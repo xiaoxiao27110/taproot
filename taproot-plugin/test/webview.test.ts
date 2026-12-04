@@ -24,6 +24,9 @@ test('dashboard webview renders as a real extension surface and supports core in
   assert.match(css, /\.content\s*\{[\s\S]*?overflow-anchor:\s*none/);
   assert.doesNotMatch(css, /\.node-card\.open \.node-card-collapse\s*\{/);
   assert.match(css, /\.node-card\.open \.name-row\s*\{[\s\S]*?grid-template-columns:\s*1fr/);
+  assert.match(css, /\.node-secret-fields\s*\{[\s\S]*?grid-template-columns:\s*1fr/);
+  assert.match(css, /\.version-meta\b/);
+  assert.match(css, /\.update-backend-btn\b/);
   assert.match(css, /\.config-node-summary-wrap:hover\s*\{[\s\S]*?background:\s*var\(--list-hover\)/);
   assert.match(css, /\.config-node-summary-wrap \.config-node-summary:hover,\s*\.config-node-summary-wrap \.node-card-collapse:hover\s*\{[\s\S]*?background:\s*transparent/);
   assert.doesNotMatch(css, /\.config-node-summary:hover\s*\{\s*background:\s*var\(--list-hover\)/);
@@ -110,6 +113,8 @@ test('dashboard webview renders as a real extension surface and supports core in
   assert.equal(headerActions.querySelector('[data-action="testAll"]'), null);
   assert.equal(headerActions.querySelector('[data-action="showConfig"]'), null);
   assert.equal(headerActions.querySelector('[data-action="installBackend"]'), null);
+  assert.equal(headerActions.querySelector('[data-action="updateBackend"]'), null);
+  assert.match(dom.window.document.querySelector('[data-version-meta]')?.textContent || '', /插件 v0\.1\.52 · 后端 v0\.2\.4/);
   assert.equal(dom.window.document.querySelector('[data-action="copyAgentPrompt"]'), null);
   const workbench = dom.window.document.querySelector('.taproot-workbench');
   assert(workbench);
@@ -558,6 +563,102 @@ test('dashboard webview supports protocol selection, jump host topology, rename 
     card2Invalid.querySelector<HTMLSelectElement>('select[data-field="jumpHost"]')?.value,
     'bastion-1',
   );
+
+  dom.window.close();
+});
+
+test('dashboard webview shows version status, updateBackend action, and merges sudo password input while preserving legacy sudo', async () => {
+  const html = await readFile(path.join(root, 'test', 'harness.html'), 'utf8');
+  const dom = new JSDOM(html, {
+    url: pathToFileURL(path.join(root, 'test', 'harness.html')).toString(),
+    runScripts: 'dangerously',
+    resources: 'usable',
+    pretendToBeVisual: true,
+  });
+  dom.window.HTMLElement.prototype.scrollIntoView = () => {};
+
+  const postedMessages: Array<{ type?: string; state?: any }> = [];
+  const originalLog = dom.window.console.log.bind(dom.window.console);
+  dom.window.console.log = (...args: unknown[]) => {
+    if (args[0] === '[taproot mock postMessage]' && args[1] && typeof args[1] === 'object') {
+      postedMessages.push(args[1] as { type?: string; state?: any });
+    }
+    originalLog(...args);
+  };
+
+  await waitFor(() => dom.window.document.body.textContent?.includes('taproot-mcp'));
+
+  // Push a state with outdated backend and a node containing legacy sudo_password.
+  sendWebviewMessage(dom, {
+    type: 'state',
+    state: {
+      configPath: '/tmp/legacy-nodes.yaml',
+      defaults: { protocol: 'ssh', user: 'admin', port: '22', pwd: '', sudo: 'default-sudo', jumpHost: '', extra: {} },
+      backend: {
+        connected: true,
+        message: 'taproot-mcp v0.2.3 已连接',
+        pluginVersion: '0.1.52',
+        installedVersion: '0.2.3',
+        bundledVersion: '0.2.4',
+        updateAvailable: true,
+        managed: true,
+      },
+      server: { running: true, url: 'http://127.0.0.1:8765/mcp', status: 'running' },
+      nodes: [
+        {
+          id: 1,
+          name: 'legacy-node',
+          protocol: 'ssh',
+          host: '10.0.0.10',
+          user: 'ops',
+          port: '22',
+          pwd: 'login-secret',
+          sudo: 'legacy-sudo-secret',
+          jumpHost: '',
+          tags: ['prod'],
+          status: 'online',
+          extra: {},
+        },
+      ],
+      activities: [],
+      approvals: [],
+    },
+  });
+
+  // Header shows plugin + backend version with bundled comparison and update button.
+  const versionMeta = dom.window.document.querySelector('[data-version-meta]');
+  assert(versionMeta);
+  assert.match(versionMeta.textContent || '', /插件 v0\.1\.52 · 后端 v0\.2\.3 \(内置 v0\.2\.4\)/);
+  const updateBtn = dom.window.document.querySelector<HTMLElement>('[data-action="updateBackend"]');
+  assert(updateBtn);
+  assert.match(updateBtn.textContent || '', /更新后端/);
+
+  // Clicking updateBackend sends updateBackend message and updates displayed version.
+  updateBtn.click();
+  assert(postedMessages.some((msg) => msg.type === 'updateBackend'));
+  await waitFor(() => (dom.window.document.querySelector('[data-version-meta]')?.textContent || '').includes('后端 v0.2.4'));
+  assert.equal(dom.window.document.querySelector('[data-action="updateBackend"]'), null);
+
+  // Switch to config view: only a single password input is rendered, no separate sudo password input.
+  click(dom, '[data-action="showConfig"]');
+  const card = dom.window.document.querySelector<HTMLElement>('[data-node-card-id="1"]');
+  assert(card);
+  assert(card.classList.contains('open'));
+  const pwdInput = card.querySelector<HTMLInputElement>('input[data-bind="node"][data-id="1"][data-field="pwd"]');
+  assert(pwdInput);
+  assert.match(pwdInput.placeholder, /登录与 sudo 共用/);
+  assert.equal(card.querySelector('input[data-field="sudo"]'), null);
+  assert.doesNotMatch(card.textContent || '', /sudo 密码/);
+
+  // Editing password and saving preserves legacy node.sudo and defaults.sudo losslessly.
+  pwdInput.value = 'new-login-secret';
+  pwdInput.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  click(dom, '[data-action="saveCfg"]');
+  const saveMsg = [...postedMessages].reverse().find((msg) => msg.type === 'saveConfig');
+  assert(saveMsg);
+  assert.equal(saveMsg.state?.defaults?.sudo, 'default-sudo');
+  assert.equal(saveMsg.state?.nodes?.[0]?.pwd, 'new-login-secret');
+  assert.equal(saveMsg.state?.nodes?.[0]?.sudo, 'legacy-sudo-secret');
 
   dom.window.close();
 });

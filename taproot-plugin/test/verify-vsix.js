@@ -21,13 +21,13 @@ const entries = new Set(unzip(['-Z1', vsixPath]).trim().split(/\r?\n/).filter(Bo
 const requiredEntries = [
   'extension/package.json',
   'extension/out/src/extension.js',
+  'extension/out/src/backendManager.js',
   'extension/out/src/configModel.js',
   'extension/out/src/processError.js',
   'extension/out/src/serverStartup.js',
   'extension/media/icon.png',
   'extension/media/taproot-icons.woff',
   'extension/media/taproot-status.svg',
-  'extension/backend/taproot_mcp-0.2.4-py3-none-any.whl',
   'extension/node_modules/js-yaml/package.json',
   'extension/node_modules/argparse/package.json',
   'extension/node_modules/@vscode/codicons/dist/codicon.css',
@@ -36,6 +36,23 @@ const requiredEntries = [
 
 for (const entry of requiredEntries) {
   assert(entries.has(entry), `VSIX is missing required runtime file: ${entry}`);
+}
+
+const bundledWheels = [...entries].filter((entry) =>
+  /^extension\/backend\/taproot_mcp-[^-]+-py3-none-any\.whl$/.test(entry),
+);
+assert(bundledWheels.length >= 1, 'VSIX is missing bundled taproot_mcp-*-py3-none-any.whl in extension/backend/');
+const pyprojectPath = path.resolve(root, '..', 'pyproject.toml');
+if (fs.existsSync(pyprojectPath)) {
+  const pyproject = fs.readFileSync(pyprojectPath, 'utf8');
+  const versionMatch = pyproject.match(/^version\s*=\s*"([^"]+)"/m);
+  if (versionMatch) {
+    const expectedWheel = `extension/backend/taproot_mcp-${versionMatch[1]}-py3-none-any.whl`;
+    assert(
+      entries.has(expectedWheel),
+      `VSIX bundled wheel does not match pyproject.toml version (${expectedWheel}); found: ${bundledWheels.join(', ')}`,
+    );
+  }
 }
 
 const forbiddenEntries = [
@@ -68,18 +85,26 @@ assert.equal(packagedManifest.preview, true);
 assert.equal(packagedManifest.icon, 'media/icon.png');
 assert.equal(packagedManifest.license, 'SEE LICENSE IN LICENSE');
 assert.equal(packagedManifest.publisher, 'xiaoxiao27110');
+assert.equal(packagedManifest.activationEvents[0], 'onStartupFinished');
 assert(packagedManifest.activationEvents.includes('onView:taproot.nodes'));
 assert(packagedManifest.activationEvents.includes('onCommand:taproot.refreshNodes'));
 assert(!packagedManifest.activationEvents.includes('onCommand:taproot.installBackend'));
 assert(packagedManifest.activationEvents.includes('onCommand:taproot.copyAgentPrompt'));
+assert(packagedManifest.activationEvents.includes('onCommand:taproot.updateBackend'));
+assert.equal(packagedManifest.contributes?.configuration?.properties?.['taproot.autoStartServer']?.default, true);
+assert.deepEqual(packagedManifest.contributes?.mcpServerDefinitionProviders, [
+  { id: 'taproot.mcpServer', label: 'Taproot MCP' },
+]);
 assert.equal(packagedManifest.contributes?.icons?.['taproot-root']?.default?.fontPath, './media/taproot-icons.woff');
 assert(commands.includes('taproot.refreshNodes'));
 assert(!commands.includes('taproot.installBackend'));
 assert(commands.includes('taproot.copyAgentPrompt'));
+assert(commands.includes('taproot.updateBackend'));
 assert(commands.includes('taproot.startServer'));
 assert(commands.includes('taproot.stopServer'));
 assert(!commandPalette.includes('taproot.installBackend'));
 assert(commandPalette.includes('taproot.copyAgentPrompt'));
+assert(commandPalette.includes('taproot.updateBackend'));
 assert(!viewTitle.includes('taproot.installBackend'));
 assert(viewTitle.includes('taproot.copyAgentPrompt'));
 
@@ -87,10 +112,13 @@ const extensionSource = unzip(['-p', vsixPath, 'extension/out/src/extension.js']
 assert(extensionSource.includes("registerCommand('taproot.refreshNodes'"));
 assert(!extensionSource.includes("registerCommand('taproot.installBackend'"));
 assert(extensionSource.includes("registerCommand('taproot.copyAgentPrompt'"));
+assert(extensionSource.includes("registerCommand('taproot.updateBackend'"));
 assert(!extensionSource.includes("case 'installBackend'"));
 assert(extensionSource.includes("case 'copyAgentPrompt'"));
-assert(extensionSource.includes('https://github.com/xiaoxiao27110/taproot/releases/latest'));
-assert(!extensionSource.includes('BUNDLED_BACKEND_WHEEL'));
+assert(extensionSource.includes("case 'updateBackend'"));
+assert(extensionSource.includes('alignManagedBackend'));
+assert(extensionSource.includes('probeTaprootHttpServer'));
+assert(extensionSource.includes('registerMcpServerDefinitionProvider'));
 assert(extensionSource.includes("['validate', '--config', configPath]"));
 assert(extensionSource.includes('waitForHttpServerReady'));
 assert(extensionSource.includes('defaultConfigPath)();'));

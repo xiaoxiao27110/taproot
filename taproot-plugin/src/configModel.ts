@@ -34,11 +34,18 @@ export interface UiNode {
 export interface BackendStatus {
   connected: boolean;
   message: string;
+  installedVersion?: string;
+  bundledVersion?: string;
+  pluginVersion?: string;
+  resolvedCommand?: string;
+  updateAvailable?: boolean;
+  managed?: boolean;
 }
 
 export interface ServerStatus {
   running: boolean;
   url: string;
+  status?: 'running' | 'stopped' | 'port_conflict';
 }
 
 export interface ActivityItem {

@@ -885,7 +885,8 @@ class TaprootTools:
     ) -> tuple[str, str | None]:
         """Wrap a shell command in sudo and prepare stdin password input."""
 
-        password = sudo_password or self.config.nodes[node].sudo_password
+        node_cfg = self.config.nodes[node]
+        password = sudo_password or node_cfg.sudo_password or node_cfg.password
         input_data = f"{password}\n" if password else None
         return f"sudo -S -p '' sh -c {shlex.quote(command)}", input_data
 

@@ -2,7 +2,7 @@
   "name": "taproot-mcp",
   "displayName": "taproot-mcp",
   "description": "Fleet-level MCP dashboard for SSH clusters: edit nodes.yaml and check taproot-mcp connectivity.",
-  "version": "0.1.52",
+  "version": "0.1.53",
   "publisher": "xiaoxiao27110",
   "license": "SEE LICENSE IN LICENSE",
   "preview": true,
@@ -50,12 +50,14 @@
     }
   },
   "activationEvents": [
+    "onStartupFinished",
     "onView:taproot.nodes",
     "onCommand:taproot.openDashboard",
     "onCommand:taproot.openConfig",
     "onCommand:taproot.testConnections",
     "onCommand:taproot.refreshNodes",
     "onCommand:taproot.copyAgentPrompt",
+    "onCommand:taproot.updateBackend",
     "onCommand:taproot.startServer",
     "onCommand:taproot.stopServer",
     "onCommand:taproot.openNodeTerminal",
@@ -91,6 +93,12 @@
         "title": "Copy Agent Prompt",
         "category": "taproot-mcp",
         "icon": "$(copy)"
+      },
+      {
+        "command": "taproot.updateBackend",
+        "title": "Update / Align Backend",
+        "category": "taproot-mcp",
+        "icon": "$(cloud-download)"
       },
       {
         "command": "taproot.startServer",
@@ -173,9 +181,20 @@
           "minimum": 1,
           "maximum": 65535,
           "description": "Port used when the extension starts the local Taproot HTTP MCP server."
+        },
+        "taproot.autoStartServer": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically start or reuse the local Taproot HTTP MCP server when VS Code starts and nodes.yaml exists."
         }
       }
     },
+    "mcpServerDefinitionProviders": [
+      {
+        "id": "taproot.mcpServer",
+        "label": "Taproot MCP"
+      }
+    ],
     "menus": {
       "commandPalette": [
         {
@@ -192,6 +211,9 @@
         },
         {
           "command": "taproot.copyAgentPrompt"
+        },
+        {
+          "command": "taproot.updateBackend"
         },
         {
           "command": "taproot.startServer"

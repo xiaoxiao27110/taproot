@@ -295,7 +295,7 @@
       const checked = byName.get(node.name);
       return checked ? { ...node, status: checked.status, error: checked.error || '' } : node;
     });
-    state.backend = incoming.backend;
+    state.backend = mergeBackendInfo(state.backend, incoming.backend);
     state.server = incoming.server;
     state.activities = incoming.activities;
     state.approvals = incoming.approvals;
@@ -316,7 +316,7 @@
       const checked = byName.get(node.name);
       return checked ? { ...node, status: checked.status, error: checked.error || '' } : node;
     });
-    state.backend = incoming.backend;
+    state.backend = mergeBackendInfo(state.backend, incoming.backend);
     state.server = incoming.server;
     if (hasActivities) {
       state.activities = incoming.activities;
@@ -422,13 +422,15 @@
         sudoShow: false,
       },
       nodes,
-      backend: next && next.backend ? next.backend : { connected: false, message: 'taproot-mcp 状态未知' },
+      backend: normalizeBackend(next && next.backend),
       server: next && next.server ? {
         running: !!next.server.running,
         url: String(next.server.url || ''),
+        status: next.server.status || (next.server.running ? 'running' : 'stopped'),
       } : {
         running: false,
         url: 'http://127.0.0.1:8765/mcp',
+        status: 'stopped',
       },
       statusStyle: ui.statusStyle || 'dot',
       view: ui.view === 'config' ? 'config' : 'detail',
@@ -532,6 +534,9 @@
         break;
       case 'copyAgentPrompt':
         vscode.postMessage({ type: 'copyAgentPrompt' });
+        break;
+      case 'updateBackend':
+        vscode.postMessage({ type: 'updateBackend' });
         break;
       case 'openConfig':
       case 'showConfig':
@@ -946,13 +951,15 @@
     return `
       <main class="editor editor-standalone">
         <div class="product-header">
-          <div>
+          <div class="product-brand">
             <div class="product-kicker">${taprootMark()}<span>taproot-mcp</span></div>
+            ${renderVersionMeta()}
           </div>
           <div class="header-actions">
             <div class="backend-state ${state.backend.connected ? '' : 'error'}">
               <span class="codicon ${state.backend.connected ? 'codicon-plug' : 'codicon-warning'}"></span>${esc(state.backend.message)}
             </div>
+            ${shouldShowUpdateBackendButton() ? `<button class="button secondary compact update-backend-btn" data-action="updateBackend" title="更新或对齐 Taproot 后端到内置版本"><span class="codicon codicon-cloud-download"></span><span>更新后端</span></button>` : ''}
           </div>
         </div>
         <div class="tabs" data-view="${state.view}"${transitionAttr} role="tablist">
@@ -984,6 +991,71 @@
         ${state.nodes.length === 0 ? renderEmpty() : `<div class="cards">${state.nodes.map(renderNodeCard).join('')}</div><button class="button add-wide" data-action="addNode"><span class="codicon codicon-add"></span>添加节点</button>`}
       </section>
     `;
+  }
+
+  function renderVersionMeta() {
+    const backend = (state && state.backend) || {};
+    const parts = [];
+    if (backend.pluginVersion) {
+      parts.push(`插件 v${backend.pluginVersion}`);
+    }
+    if (backend.installedVersion) {
+      const suffix = backend.updateAvailable && backend.bundledVersion
+        ? ` (内置 v${backend.bundledVersion})`
+        : '';
+      parts.push(`后端 v${backend.installedVersion}${suffix}`);
+    } else if (!backend.connected) {
+      const suffix = backend.bundledVersion ? ` (内置 v${backend.bundledVersion})` : '';
+      parts.push(`后端 未安装${suffix}`);
+    } else if (backend.bundledVersion) {
+      parts.push(`后端 未知 (内置 v${backend.bundledVersion})`);
+    }
+    if (!parts.length) {
+      return '';
+    }
+    const needsUpdate = !backend.connected || !!backend.updateAvailable;
+    return `<div class="version-meta ${needsUpdate ? 'needs-update' : ''}" data-version-meta>${esc(parts.join(' · '))}</div>`;
+  }
+
+  function shouldShowUpdateBackendButton() {
+    if (!state || !state.backend) {
+      return false;
+    }
+    return !state.backend.connected || !!state.backend.updateAvailable;
+  }
+
+  function normalizeBackend(raw) {
+    if (!raw || typeof raw !== 'object') {
+      return { connected: false, message: 'taproot-mcp 状态未知' };
+    }
+    return {
+      connected: !!raw.connected,
+      message: String(raw.message || (raw.connected ? 'taproot-mcp 已连接' : 'taproot-mcp 未连接')),
+      installedVersion: raw.installedVersion ? String(raw.installedVersion) : undefined,
+      bundledVersion: raw.bundledVersion ? String(raw.bundledVersion) : undefined,
+      pluginVersion: raw.pluginVersion ? String(raw.pluginVersion) : undefined,
+      resolvedCommand: raw.resolvedCommand ? String(raw.resolvedCommand) : undefined,
+      updateAvailable: typeof raw.updateAvailable === 'boolean' ? raw.updateAvailable : undefined,
+      managed: typeof raw.managed === 'boolean' ? raw.managed : undefined,
+    };
+  }
+
+  function mergeBackendInfo(current, incoming) {
+    const prev = current || {};
+    const keepVersion = incoming.connected && !incoming.installedVersion;
+    return {
+      ...incoming,
+      pluginVersion: incoming.pluginVersion || prev.pluginVersion,
+      bundledVersion: incoming.bundledVersion || prev.bundledVersion,
+      installedVersion: incoming.installedVersion || (keepVersion ? prev.installedVersion : undefined),
+      resolvedCommand: incoming.resolvedCommand || (keepVersion ? prev.resolvedCommand : undefined),
+      updateAvailable: typeof incoming.updateAvailable === 'boolean'
+        ? incoming.updateAvailable
+        : (keepVersion ? prev.updateAvailable : undefined),
+      managed: typeof incoming.managed === 'boolean'
+        ? incoming.managed
+        : (keepVersion ? prev.managed : undefined),
+    };
   }
 
   function taprootMark() {
@@ -1037,8 +1109,7 @@
           ${textField(isTelnet ? 'Telnet 端口' : 'SSH 端口', node.port, 'node', 'port', node.id, isTelnet ? '23' : '22')}
         </div>
         <div class="node-secret-fields">
-          ${secretField('密码', node.pwd, 'node', 'pwd', `p${node.id}`, '可留空', node.id, !!node.pwd)}
-          ${secretField('sudo 密码', node.sudo, 'node', 'sudo', `s${node.id}`, '可留空', node.id, !!node.sudo)}
+          ${secretField('密码', node.pwd, 'node', 'pwd', `p${node.id}`, '登录与 sudo 共用，密钥登录可留空', node.id, !!node.pwd)}
         </div>
         ${renderTags(node)}
       </article>
@@ -1956,13 +2027,38 @@
       setTimeout(() => receive({ type: 'toast', message: '已复制 Agent 提示词。把它粘贴到你的 agent 工具里，让它安装、启动并连接 Taproot backend。' }), 40);
       return;
     }
+    if (message.type === 'updateBackend') {
+      const next = mockState();
+      const targetVersion = (state && state.backend && state.backend.bundledVersion) || next.backend.bundledVersion || '0.2.4';
+      next.backend = {
+        ...next.backend,
+        connected: true,
+        installedVersion: targetVersion,
+        bundledVersion: targetVersion,
+        updateAvailable: false,
+        message: `taproot-mcp v${targetVersion} 已连接`,
+      };
+      setTimeout(() => {
+        receive({ type: 'statusUpdate', state: next });
+        receive({ type: 'toast', message: `Taproot 后端已更新至 v${targetVersion}` });
+      }, 40);
+      return;
+    }
   }
 
   function mockState() {
     return {
       configPath: '/tmp/taproot-nodes.localhost.yaml',
       defaults: { protocol: 'ssh', user: 'admin', port: '22', pwd: '', sudo: '', jumpHost: '', extra: { key: '~/.ssh/id_rsa' } },
-      backend: { connected: true, message: 'taproot-mcp 已连接' },
+      backend: {
+        connected: true,
+        message: 'taproot-mcp 已连接',
+        pluginVersion: '0.1.52',
+        installedVersion: '0.2.4',
+        bundledVersion: '0.2.4',
+        updateAvailable: false,
+        managed: true,
+      },
       server: { running: true, url: 'http://127.0.0.1:8765/mcp' },
       nodes: [
         { id: 1, name: 'gpu-node-1', protocol: 'ssh', host: '192.168.1.101', user: '', port: '', pwd: '', sudo: '', jumpHost: '', tags: ['gpu', 'h200', 'vllm'], status: 'online', extra: {} },

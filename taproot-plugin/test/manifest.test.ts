@@ -14,20 +14,27 @@ test('extension manifest contributes a taproot-mcp activity bar view', async () 
   assert(contributes.views.taproot.some((item: { id: string }) => item.id === 'taproot.nodes'));
   assert.equal(contributes.icons['taproot-root'].default.fontPath, './media/taproot-icons.woff');
   assert.equal(contributes.icons['taproot-root'].default.fontCharacter, '\\F101');
+  assert.equal(manifest.activationEvents[0], 'onStartupFinished');
   assert(manifest.activationEvents.includes('onView:taproot.nodes'));
   assert(manifest.activationEvents.includes('onCommand:taproot.openConfig'));
   assert(manifest.activationEvents.includes('onCommand:taproot.startServer'));
   assert(manifest.activationEvents.includes('onCommand:taproot.stopServer'));
   assert(!manifest.activationEvents.includes('onCommand:taproot.installBackend'));
   assert(manifest.activationEvents.includes('onCommand:taproot.copyAgentPrompt'));
+  assert(manifest.activationEvents.includes('onCommand:taproot.updateBackend'));
   assert.equal(contributes.configuration.properties['taproot.statusPollIntervalSeconds'].default, 60);
   assert.equal(contributes.configuration.properties['taproot.httpHost'].default, '127.0.0.1');
   assert.equal(contributes.configuration.properties['taproot.httpPort'].default, 8765);
+  assert.equal(contributes.configuration.properties['taproot.autoStartServer'].default, true);
   assert.equal(contributes.configuration.properties['taproot.pythonCommand'], undefined);
+  assert.deepEqual(contributes.mcpServerDefinitionProviders, [
+    { id: 'taproot.mcpServer', label: 'Taproot MCP' },
+  ]);
   assert(!contributes.menus['view/title'].some((item: { command: string }) => item.command === 'taproot.openDashboard'));
   assert(!contributes.menus['view/title'].some((item: { command: string }) => item.command === 'taproot.testConnections'));
   assert(!contributes.menus.commandPalette.some((item: { command: string }) => item.command === 'taproot.installBackend'));
   assert(contributes.menus.commandPalette.some((item: { command: string }) => item.command === 'taproot.copyAgentPrompt'));
+  assert(contributes.menus.commandPalette.some((item: { command: string }) => item.command === 'taproot.updateBackend'));
   assert(contributes.menus['view/title'].some((item: { command: string }) => item.command === 'taproot.openConfig'));
   assert(!contributes.menus['view/title'].some((item: { command: string }) => item.command === 'taproot.installBackend'));
   assert(contributes.menus['view/title'].some((item: { command: string }) => item.command === 'taproot.copyAgentPrompt'));
@@ -47,13 +54,17 @@ test('extension manifest contributes a taproot-mcp activity bar view', async () 
   const currentStateBlock = extensionSource.match(/async currentState\(\): Promise<DashboardState> \{([\s\S]*?)\n  \}/)?.[1] || '';
   assert(!currentStateBlock.includes('scheduleAutoCheck'));
   assert(extensionSource.includes('dashboard.startStatusPolling();'));
+  assert(extensionSource.includes('dashboard.registerMcpServerProvider();'));
+  assert(extensionSource.includes('dashboard.bootstrapBackendAndServer();'));
   assert(!extensionSource.includes("registerCommand('taproot.installBackend'"));
   assert(extensionSource.includes("registerCommand('taproot.copyAgentPrompt'"));
+  assert(extensionSource.includes("registerCommand('taproot.updateBackend'"));
   assert(!extensionSource.includes("case 'installBackend'"));
   assert(extensionSource.includes("case 'copyAgentPrompt'"));
-  assert(extensionSource.includes('BACKEND_RELEASE_URL'));
-  assert(extensionSource.includes('https://github.com/xiaoxiao27110/taproot/releases/latest'));
-  assert(!extensionSource.includes('BUNDLED_BACKEND_WHEEL'));
+  assert(extensionSource.includes("case 'updateBackend'"));
+  assert(extensionSource.includes('alignManagedBackend'));
+  assert(extensionSource.includes('probeTaprootHttpServer'));
+  assert(extensionSource.includes('registerMcpServerDefinitionProvider'));
   assert(extensionSource.includes("registerCommand('taproot.startServer'"));
   assert(extensionSource.includes("registerCommand('taproot.stopServer'"));
   assert(extensionSource.includes('buildAgentPrompt'));
@@ -62,7 +73,6 @@ test('extension manifest contributes a taproot-mcp activity bar view', async () 
   assert(extensionSource.includes('return defaultConfigPath();'));
   assert(!extensionSource.includes('return defaultConfigPath(root);'));
   assert(!extensionSource.includes('createInitialConfig('));
-  assert(!extensionSource.includes('managedVenvDir'));
   assert(!extensionSource.includes('Install with --user'));
   assert(extensionSource.includes("'--transport'"));
   assert(extensionSource.includes("'http'"));

@@ -6,6 +6,15 @@ import * as vscode from 'vscode';
 
 import { buildAgentPrompt } from './agentPrompt';
 import {
+  alignManagedBackend,
+  BackendAlignResult,
+  BundledWheelInfo,
+  compareVersions,
+  findBundledBackendWheel,
+  resolveBackendCommand,
+} from './backendManager';
+import {
+  BackendStatus,
   DashboardState,
   defaultConfigPath,
   effectivePort,
@@ -18,11 +27,12 @@ import {
   resolveJumpChain,
   resolveSshConnection,
   serializeNodesYaml,
+  ServerStatus,
   stateForSerialization,
   validateState,
 } from './configModel';
 import { summarizeProcessError } from './processError';
-import { isTcpPortOpen, waitForHttpServerReady } from './serverStartup';
+import { HttpServerProbeResult, probeTaprootHttpServer, waitForHttpServerReady } from './serverStartup';
 
 interface WebviewMessage {
   type: string;
@@ -39,18 +49,32 @@ interface TaprootTreeNode {
 const BACKEND_RELEASE_URL = 'https://github.com/xiaoxiao27110/taproot/releases/latest';
 
 export function activate(context: vscode.ExtensionContext): void {
-  const dashboard = new TaprootDashboard(context);
+  const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50);
+  status.command = 'taproot.openDashboard';
+  status.text = '$(taproot-root) taproot-mcp';
+  status.tooltip = 'Open taproot-mcp dashboard';
+  status.show();
+
+  const dashboard = new TaprootDashboard(context, status);
   void vscode.commands.executeCommand('setContext', 'taproot.serverStatusKnown', false);
   void dashboard.syncServerRunningContext();
+  dashboard.registerMcpServerProvider();
   dashboard.startStatusPolling();
+  void dashboard.bootstrapBackendAndServer();
   const treeProvider = new TaprootNodesProvider(dashboard);
   const treeView = vscode.window.createTreeView('taproot.nodes', {
     treeDataProvider: treeProvider,
   });
 
   context.subscriptions.push(
+    status,
     treeView,
     dashboard.onDidChangeState(() => treeProvider.refresh()),
+    vscode.workspace.onDidChangeConfiguration((event) => {
+      if (event.affectsConfiguration('taproot')) {
+        void dashboard.handleConfigurationChange();
+      }
+    }),
     vscode.commands.registerCommand('taproot.openDashboard', (item?: TaprootTreeNode | string) => {
       const nodeName = typeof item === 'string' ? item : item?.nodeName;
       return dashboard.open(nodeName);
@@ -67,6 +91,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('taproot.startServer', () => dashboard.startHttpServer()),
     vscode.commands.registerCommand('taproot.stopServer', () => dashboard.stopHttpServer()),
     vscode.commands.registerCommand('taproot.copyAgentPrompt', () => dashboard.copyAgentPrompt()),
+    vscode.commands.registerCommand('taproot.updateBackend', () => dashboard.updateBackend()),
     vscode.commands.registerCommand('taproot.openNodeTerminal', async (item?: TaprootTreeNode) => {
       await dashboard.openTerminalForNode(item?.nodeName);
     }),
@@ -74,13 +99,6 @@ export function activate(context: vscode.ExtensionContext): void {
       await dashboard.copySshForNode(item?.nodeName);
     }),
   );
-
-  const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50);
-  status.command = 'taproot.openDashboard';
-  status.text = '$(taproot-root) taproot-mcp';
-  status.tooltip = 'Open taproot-mcp dashboard';
-  status.show();
-  context.subscriptions.push(status);
 }
 
 export function deactivate(): void {
@@ -93,16 +111,281 @@ class TaprootDashboard {
   private pendingNodeName: string | undefined;
   private pendingView: 'config' | undefined;
   private readonly stateEmitter = new vscode.EventEmitter<void>();
+  private readonly mcpDefinitionsEmitter = new vscode.EventEmitter<void>();
   private autoCheckPromise: Promise<DashboardState> | undefined;
+  private bootstrapPromise: Promise<void> | undefined;
   private suppressNextAutoCheck = false;
   private statusPollTimer: NodeJS.Timeout | undefined;
   private serverProcess: cp.ChildProcess | undefined;
+  private lastBackendAlign: BackendAlignResult | undefined;
 
   readonly onDidChangeState = this.stateEmitter.event;
 
-  constructor(private readonly context: vscode.ExtensionContext) {
+  constructor(
+    private readonly context: vscode.ExtensionContext,
+    private readonly statusBarItem?: vscode.StatusBarItem,
+  ) {
+    this.context.subscriptions.push(this.stateEmitter, this.mcpDefinitionsEmitter);
     this.context.subscriptions.push({ dispose: () => this.stopStatusPolling() });
     this.context.subscriptions.push({ dispose: () => void this.stopHttpServer({ silent: true }) });
+  }
+
+  registerMcpServerProvider(): void {
+    const lmApi = (vscode as unknown as {
+      lm?: {
+        registerMcpServerDefinitionProvider?: (
+          id: string,
+          provider: {
+            onDidChangeMcpServerDefinitions?: vscode.Event<void>;
+            provideMcpServerDefinitions: () => unknown[];
+            resolveMcpServerDefinition?: (server: unknown) => Promise<unknown>;
+          },
+        ) => vscode.Disposable;
+      };
+    }).lm;
+    if (!lmApi?.registerMcpServerDefinitionProvider) {
+      return;
+    }
+
+    const McpHttpCtor = (vscode as unknown as {
+      McpHttpServerDefinition?: new (
+        label: string,
+        uri: vscode.Uri,
+        headers?: Record<string, string>,
+        version?: string,
+      ) => unknown;
+    }).McpHttpServerDefinition;
+
+    try {
+      const disposable = lmApi.registerMcpServerDefinitionProvider('taproot.mcpServer', {
+        onDidChangeMcpServerDefinitions: this.mcpDefinitionsEmitter.event,
+        provideMcpServerDefinitions: () => {
+          const uri = vscode.Uri.parse(this.serverUrl());
+          const version =
+            this.lastBackendAlign?.installedVersion
+            ?? this.lastBackendAlign?.bundledVersion
+            ?? this.pluginVersion();
+          if (typeof McpHttpCtor === 'function') {
+            return [new McpHttpCtor('Taproot MCP', uri, undefined, version)];
+          }
+          return [{ label: 'Taproot MCP', uri, version }];
+        },
+        resolveMcpServerDefinition: async (server: unknown) => {
+          await this.ensureServerRunningForMcp();
+          return server;
+        },
+      });
+      this.context.subscriptions.push(disposable);
+    } catch {
+      // Older VS Code host builds may not support MCP server definition providers.
+    }
+  }
+
+  async bootstrapBackendAndServer(): Promise<void> {
+    if (this.bootstrapPromise) {
+      return this.bootstrapPromise;
+    }
+    this.bootstrapPromise = this.runBootstrap().finally(() => {
+      this.bootstrapPromise = undefined;
+    });
+    return this.bootstrapPromise;
+  }
+
+  private async runBootstrap(): Promise<void> {
+    try {
+      const result = await alignManagedBackend({
+        configuredCommand: this.taprootCommand(),
+        extensionPath: this.context.extensionPath,
+      });
+      this.lastBackendAlign = result;
+
+      if (result.action === 'upgraded' || result.action === 'installed') {
+        this.mcpDefinitionsEmitter.fire();
+      }
+
+      if (result.action === 'upgraded') {
+        await this.handleBackendUpgraded(result);
+      }
+
+      await this.refreshUiState();
+
+      if (this.autoStartServerEnabled() && (await this.configFileExists())) {
+        await this.startHttpServer({ announce: false, silentConflict: true });
+      }
+    } catch {
+      // Never block extension activation if background bootstrap encounters an unexpected error.
+    }
+  }
+
+  private async handleBackendUpgraded(result: BackendAlignResult): Promise<void> {
+    if (this.serverProcess && this.serverProcess.exitCode === null) {
+      await this.stopHttpServer({ silent: true });
+      await this.startHttpServer({ announce: false, silentConflict: true });
+      return;
+    }
+
+    const probe = await this.probeServerState();
+    if (probe === 'taproot') {
+      const versionLabel = result.installedVersion ? `v${result.installedVersion}` : '最新版本';
+      vscode.window.showInformationMessage(
+        `Taproot 后端已自动升级至 ${versionLabel}；检测到外部 Taproot HTTP MCP 服务正在运行 (${this.serverUrl()})，请重启该外部进程以生效新版。`,
+      );
+    }
+  }
+
+  private async ensureServerRunningForMcp(): Promise<void> {
+    if (this.bootstrapPromise) {
+      await this.bootstrapPromise;
+    }
+    if (!(await this.configFileExists())) {
+      return;
+    }
+    const probe = await this.probeServerState();
+    if (probe === 'stopped') {
+      await this.startHttpServer({ announce: false, silentConflict: true });
+    }
+  }
+
+  async handleConfigurationChange(): Promise<void> {
+    this.lastBackendAlign = undefined;
+    this.mcpDefinitionsEmitter.fire();
+    await this.syncServerRunningContext();
+    await this.refreshUiState();
+  }
+
+  async updateBackend(): Promise<void> {
+    if (this.bootstrapPromise) {
+      await this.bootstrapPromise;
+    }
+
+    const configuredCommand = this.taprootCommand();
+    const bundled = await findBundledBackendWheel(this.context.extensionPath);
+    const resolved = await resolveBackendCommand({
+      configuredCommand,
+      bundledVersion: bundled?.version,
+    });
+
+    if (resolved.custom) {
+      await this.handleCustomBackendUpdate(resolved, bundled);
+      await this.refreshUiState();
+      return;
+    }
+
+    const result = await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: 'Taproot: 正在对齐/更新后端…',
+        cancellable: false,
+      },
+      () =>
+        alignManagedBackend({
+          configuredCommand,
+          extensionPath: this.context.extensionPath,
+          bundledWheel: bundled,
+        }),
+    );
+
+    this.lastBackendAlign = result;
+
+    if (result.action === 'up-to-date') {
+      const label = result.installedVersion ? `v${result.installedVersion}` : '最新版本';
+      vscode.window.showInformationMessage(`Taproot 后端已是最新 (${label})。`);
+    } else if (result.action === 'upgraded' || result.action === 'installed') {
+      this.mcpDefinitionsEmitter.fire();
+      const label = result.installedVersion ? `v${result.installedVersion}` : '最新版本';
+      if (result.action === 'upgraded') {
+        await this.handleBackendUpgraded(result);
+      }
+      vscode.window.showInformationMessage(
+        result.action === 'installed'
+          ? `Taproot 后端已安装完成 (${label})。`
+          : `Taproot 后端已升级至 ${label}。`,
+      );
+    } else if (result.action === 'failed') {
+      const action = await vscode.window.showErrorMessage(
+        `Taproot 后端更新失败：${result.error || '未知错误'}`,
+        '复制 Agent 提示词',
+      );
+      if (action === '复制 Agent 提示词') {
+        await this.copyAgentPrompt({ announce: false });
+      }
+    }
+
+    await this.refreshUiState();
+  }
+
+  private async handleCustomBackendUpdate(
+    resolved: Awaited<ReturnType<typeof resolveBackendCommand>>,
+    bundled: BundledWheelInfo | undefined,
+  ): Promise<void> {
+    if (!bundled) {
+      vscode.window.showWarningMessage('插件内未找到内置 taproot-mcp wheel 文件，无法更新自定义后端。');
+      return;
+    }
+
+    if (
+      resolved.exists &&
+      resolved.installedVersion &&
+      compareVersions(resolved.installedVersion, bundled.version) >= 0
+    ) {
+      vscode.window.showInformationMessage(
+        `自定义 Taproot 后端 (${resolved.command}) 已是最新 (v${resolved.installedVersion})。`,
+      );
+      return;
+    }
+
+    const currentDesc = resolved.installedVersion ? `v${resolved.installedVersion}` : '版本未知';
+    const manualCmd = resolved.pythonPath
+      ? `${shellQuote(resolved.pythonPath)} -m pip install --no-index --no-deps --upgrade --force-reinstall ${shellQuote(bundled.wheelPath)}`
+      : `pip install --upgrade ${shellQuote(bundled.wheelPath)}`;
+
+    if (resolved.pythonPath) {
+      const choice = await vscode.window.showInformationMessage(
+        `当前配置了自定义后端路径 (${resolved.command}，当前 ${currentDesc}，插件内置 v${bundled.version})。是否使用插件内置 wheel 升级该环境？`,
+        '升级该环境',
+        '复制升级命令',
+      );
+      if (choice === '升级该环境') {
+        const result = await vscode.window.withProgress(
+          {
+            location: vscode.ProgressLocation.Notification,
+            title: 'Taproot: 正在升级自定义后端环境…',
+            cancellable: false,
+          },
+          () =>
+            alignManagedBackend({
+              configuredCommand: resolved.command,
+              extensionPath: this.context.extensionPath,
+              bundledWheel: bundled,
+              forceUpgradeCustom: true,
+            }),
+        );
+        this.lastBackendAlign = result;
+        if (result.action === 'upgraded') {
+          this.mcpDefinitionsEmitter.fire();
+          await this.handleBackendUpgraded(result);
+          vscode.window.showInformationMessage(`自定义 Taproot 后端已升级至 v${result.installedVersion ?? bundled.version}。`);
+        } else if (result.action === 'failed') {
+          vscode.window.showErrorMessage(`自定义后端升级失败：${result.error || '未知错误'}`);
+        }
+      } else if (choice === '复制升级命令') {
+        await vscode.env.clipboard.writeText(manualCmd);
+        vscode.window.showInformationMessage(`已复制升级命令：${manualCmd}`);
+      }
+      return;
+    }
+
+    const choice = await vscode.window.showInformationMessage(
+      `当前配置了自定义后端路径 (${resolved.command}，当前 ${currentDesc}，插件内置 v${bundled.version})，未自动定位到其 Python 环境。请手动升级或复制 Agent 提示词。`,
+      '复制升级命令',
+      '复制 Agent 提示词',
+    );
+    if (choice === '复制升级命令') {
+      await vscode.env.clipboard.writeText(manualCmd);
+      vscode.window.showInformationMessage(`已复制升级命令：${manualCmd}`);
+    } else if (choice === '复制 Agent 提示词') {
+      await this.copyAgentPrompt({ announce: false });
+    }
   }
 
   startStatusPolling(): void {
@@ -199,20 +482,34 @@ class TaprootDashboard {
   }
 
   async syncServerRunningContext(): Promise<boolean> {
-    const running = await this.configuredServerRunning();
+    const probe = await this.probeServerState();
+    const running = probe === 'taproot';
     await vscode.commands.executeCommand('setContext', 'taproot.serverRunning', running);
     await vscode.commands.executeCommand('setContext', 'taproot.serverStatusKnown', true);
     return running;
   }
 
-  async startHttpServer(options: { announce?: boolean } = {}): Promise<boolean> {
+  async startHttpServer(options: { announce?: boolean; silentConflict?: boolean } = {}): Promise<boolean> {
     const announce = options.announce ?? true;
-    if (await this.configuredServerRunning()) {
+    const silentConflict = options.silentConflict ?? false;
+    const probe = await this.probeServerState();
+    if (probe === 'taproot') {
       if (announce) {
         vscode.window.showInformationMessage(`Taproot MCP server is already running at ${this.serverUrl()}`);
       }
       await this.refreshUiState();
       return true;
+    }
+    if (probe === 'port_conflict') {
+      await vscode.commands.executeCommand('setContext', 'taproot.serverRunning', false);
+      await vscode.commands.executeCommand('setContext', 'taproot.serverStatusKnown', true);
+      if (!silentConflict) {
+        vscode.window.showErrorMessage(
+          `端口 ${this.httpPort()} 已被其他程序占用，请在设置中修改 taproot.httpPort 或释放端口。`,
+        );
+      }
+      await this.refreshUiState();
+      return false;
     }
 
     const configPath = this.resolveConfigPath();
@@ -221,12 +518,14 @@ class TaprootDashboard {
     } catch (error) {
       const err = error as NodeJS.ErrnoException;
       if (err.code === 'ENOENT') {
-        const action = await vscode.window.showErrorMessage(
-          `Taproot config not found: ${configPath}. Save nodes first, then start the MCP server.`,
-          'Open Config',
-        );
-        if (action === 'Open Config') {
-          await this.openConfig();
+        if (announce) {
+          const action = await vscode.window.showErrorMessage(
+            `Taproot config not found: ${configPath}. Save nodes first, then start the MCP server.`,
+            'Open Config',
+          );
+          if (action === 'Open Config') {
+            await this.openConfig();
+          }
         }
         return false;
       } else {
@@ -234,17 +533,19 @@ class TaprootDashboard {
       }
     }
 
-    const command = this.taprootCommand();
+    const command = await this.resolveActiveTaprootCommand();
     try {
       await runProcess(command, ['validate', '--config', configPath], 10_000);
     } catch (error) {
-      const message = [
-        `Taproot config validation failed: ${summarizeProcessError(error)}.`,
-        '确认 taproot.taprootMcpCommand 指向可用的 taproot-mcp；需要安装时请复制 Agent 提示词交给 Agent 处理。',
-      ].join(' ');
-      const action = await vscode.window.showErrorMessage(message, 'Open Config');
-      if (action === 'Open Config') {
-        await this.openConfig();
+      if (announce) {
+        const message = [
+          `Taproot config validation failed: ${summarizeProcessError(error)}.`,
+          '确认 taproot.taprootMcpCommand 指向可用的 taproot-mcp；需要安装时请运行「Taproot: Update / Align Backend」或复制 Agent 提示词。',
+        ].join(' ');
+        const action = await vscode.window.showErrorMessage(message, 'Open Config');
+        if (action === 'Open Config') {
+          await this.openConfig();
+        }
       }
       return false;
     }
@@ -262,7 +563,7 @@ class TaprootDashboard {
     ];
     let ready = false;
     const child = cp.spawn(command, args, {
-      shell: process.platform === 'win32',
+      shell: shouldUseShellForCommand(command),
       windowsHide: true,
     });
 
@@ -277,7 +578,9 @@ class TaprootDashboard {
       this.serverProcess = undefined;
       void this.syncServerRunningContext();
       void this.refreshUiState();
-      vscode.window.showErrorMessage(`Taproot MCP server failed to start: ${formatError(error)}`);
+      if (announce) {
+        vscode.window.showErrorMessage(`Taproot MCP server failed to start: ${formatError(error)}`);
+      }
     });
     child.on('close', (code) => {
       void (async () => {
@@ -286,7 +589,7 @@ class TaprootDashboard {
           await this.syncServerRunningContext();
           await this.refreshUiState();
         }
-        if (code !== null && code !== 0 && ready && !(await this.configuredServerRunning())) {
+        if (code !== null && code !== 0 && ready && (await this.probeServerState()) !== 'taproot') {
           const detail = output.trim();
           vscode.window.showErrorMessage(`Taproot MCP server exited (${code})${detail ? `: ${detail}` : ''}`);
         }
@@ -302,7 +605,8 @@ class TaprootDashboard {
         this.serverProcess = undefined;
       }
       child.kill();
-      if (await this.configuredServerRunning()) {
+      const postProbe = await this.probeServerState();
+      if (postProbe === 'taproot') {
         await this.syncServerRunningContext();
         await this.refreshUiState();
         if (announce) {
@@ -311,10 +615,21 @@ class TaprootDashboard {
         return true;
       }
       await this.syncServerRunningContext();
-      const detail = output.trim();
-      vscode.window.showErrorMessage(
-        `Taproot MCP server failed to start: ${summarizeProcessError(error)}${detail ? `: ${summarizeProcessError(detail)}` : ''}`,
-      );
+      if (postProbe === 'port_conflict') {
+        if (!silentConflict) {
+          vscode.window.showErrorMessage(
+            `端口 ${this.httpPort()} 已被其他程序占用，请在设置中修改 taproot.httpPort 或释放端口。`,
+          );
+        }
+        await this.refreshUiState();
+        return false;
+      }
+      if (announce) {
+        const detail = output.trim();
+        vscode.window.showErrorMessage(
+          `Taproot MCP server failed to start: ${summarizeProcessError(error)}${detail ? `: ${summarizeProcessError(detail)}` : ''}`,
+        );
+      }
       await this.refreshUiState();
       return false;
     }
@@ -353,12 +668,20 @@ class TaprootDashboard {
 
   async copyAgentPrompt(options: { announce?: boolean } = {}): Promise<void> {
     const announce = options.announce ?? true;
+    const bundled = await findBundledBackendWheel(this.context.extensionPath);
+    const resolved = await resolveBackendCommand({
+      configuredCommand: this.taprootCommand(),
+      bundledVersion: bundled?.version,
+    });
     const prompt = buildAgentPrompt({
       configPath: this.resolveConfigPath(),
       releaseUrl: BACKEND_RELEASE_URL,
       remoteName: vscode.env.remoteName,
       serverUrl: this.serverUrl(),
-      taprootCommand: this.taprootCommand(),
+      taprootCommand: resolved.command,
+      bundledWheelPath: bundled?.wheelPath,
+      bundledVersion: bundled?.version,
+      installedVersion: resolved.installedVersion,
     });
     await vscode.env.clipboard.writeText(prompt);
     await this.refreshUiState();
@@ -404,6 +727,9 @@ class TaprootDashboard {
         case 'copyAgentPrompt':
           await this.copyAgentPrompt({ announce: false });
           break;
+        case 'updateBackend':
+          await this.updateBackend();
+          break;
         default:
           this.post({ type: 'error', message: `Unknown message: ${message.type}` });
       }
@@ -416,6 +742,7 @@ class TaprootDashboard {
     const configPath = this.resolveConfigPath();
     const backend = await this.checkBackend();
     const server = await this.localServerState();
+    this.updateStatusBarTooltip(backend, server);
     try {
       const text = await fs.readFile(configPath, 'utf8');
       const state = {
@@ -449,8 +776,9 @@ class TaprootDashboard {
 
   private async loadHistory(configPath: string): Promise<DashboardState['activities']> {
     try {
+      const command = await this.resolveActiveTaprootCommand();
       const output = await runProcess(
-        this.taprootCommand(),
+        command,
         ['history', '--config', configPath, '--limit', '200'],
         10_000,
       );
@@ -523,7 +851,7 @@ class TaprootDashboard {
     await fs.writeFile(tmpConfig, serializeNodesYaml(checkState), 'utf8');
 
     try {
-      const command = this.taprootCommand();
+      const command = await this.resolveActiveTaprootCommand();
       // taproot-mcp check exits 1 when any node fails, but still prints per-node results.
       let checkOutput: string;
       try {
@@ -706,18 +1034,23 @@ class TaprootDashboard {
     return defaultConfigPath();
   }
 
-  private async localServerState(): Promise<DashboardState['server']> {
+  private async localServerState(): Promise<ServerStatus> {
+    const probe = await this.probeServerState();
+    const running = probe === 'taproot';
+    await vscode.commands.executeCommand('setContext', 'taproot.serverRunning', running);
+    await vscode.commands.executeCommand('setContext', 'taproot.serverStatusKnown', true);
     return {
-      running: await this.syncServerRunningContext(),
+      running,
       url: this.serverUrl(),
+      status: probe === 'taproot' ? 'running' : probe,
     };
   }
 
-  private async configuredServerRunning(): Promise<boolean> {
+  private async probeServerState(): Promise<HttpServerProbeResult> {
     if (this.serverProcess && this.serverProcess.exitCode === null) {
-      return true;
+      return 'taproot';
     }
-    return isTcpPortOpen(this.httpHost(), this.httpPort());
+    return probeTaprootHttpServer(this.serverUrl(), this.httpHost(), this.httpPort());
   }
 
   private async refreshUiState(): Promise<void> {
@@ -728,6 +1061,55 @@ class TaprootDashboard {
 
   private taprootCommand(): string {
     return vscode.workspace.getConfiguration('taproot').get<string>('taprootMcpCommand')?.trim() || 'taproot-mcp';
+  }
+
+  private autoStartServerEnabled(): boolean {
+    return vscode.workspace.getConfiguration('taproot').get<boolean>('autoStartServer') ?? true;
+  }
+
+  private pluginVersion(): string {
+    const pkg = this.context.extension?.packageJSON as { version?: unknown } | undefined;
+    return typeof pkg?.version === 'string' && pkg.version.trim() ? pkg.version.trim() : '0.0.0';
+  }
+
+  private async configFileExists(): Promise<boolean> {
+    try {
+      await fs.access(this.resolveConfigPath());
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async resolveActiveTaprootCommand(): Promise<string> {
+    const bundled = await findBundledBackendWheel(this.context.extensionPath);
+    const resolved = await resolveBackendCommand({
+      configuredCommand: this.taprootCommand(),
+      bundledVersion: bundled?.version,
+    });
+    return resolved.command;
+  }
+
+  private updateStatusBarTooltip(backend: BackendStatus, server: ServerStatus): void {
+    if (!this.statusBarItem) {
+      return;
+    }
+    const pluginVer = backend.pluginVersion || this.pluginVersion();
+    const backendVer = backend.installedVersion
+      ? `v${backend.installedVersion}${backend.updateAvailable && backend.bundledVersion ? ` (内置 v${backend.bundledVersion})` : ''}`
+      : `未安装${backend.bundledVersion ? ` (内置 v${backend.bundledVersion})` : ''}`;
+    const serverStateText =
+      server.status === 'port_conflict'
+        ? '端口被其他进程占用'
+        : server.running
+          ? '运行中'
+          : '未启动';
+    this.statusBarItem.tooltip = [
+      `taproot-mcp (插件 v${pluginVer})`,
+      `后端版本: ${backendVer}`,
+      `MCP 服务: ${server.url} (${serverStateText})`,
+      '点击打开节点面板',
+    ].join('\n');
   }
 
   private httpHost(): string {
@@ -748,13 +1130,46 @@ class TaprootDashboard {
     return Math.max(0, seconds) * 1_000;
   }
 
-  private async checkBackend() {
-    const command = this.taprootCommand();
+  private async checkBackend(): Promise<BackendStatus> {
+    const pluginVersion = this.pluginVersion();
+    const bundled = await findBundledBackendWheel(this.context.extensionPath);
+    const resolved = await resolveBackendCommand({
+      configuredCommand: this.taprootCommand(),
+      bundledVersion: bundled?.version,
+    });
+    const command = resolved.command;
+    const updateAvailable = Boolean(
+      bundled && (!resolved.installedVersion || compareVersions(resolved.installedVersion, bundled.version) < 0),
+    );
     try {
       await runProcess(command, ['--help'], 10_000);
-      return { connected: true, message: 'taproot-mcp 已连接' };
+      const message = resolved.installedVersion
+        ? `taproot-mcp v${resolved.installedVersion} 已连接`
+        : 'taproot-mcp 已连接';
+      return {
+        connected: true,
+        message,
+        installedVersion: resolved.installedVersion,
+        bundledVersion: bundled?.version,
+        pluginVersion,
+        resolvedCommand: command,
+        updateAvailable,
+        managed: resolved.managed,
+      };
     } catch (error) {
-      return { connected: false, message: formatBackendUnavailable(command, error) };
+      const bootstrapError = this.lastBackendAlign?.action === 'failed' ? this.lastBackendAlign.error : undefined;
+      return {
+        connected: false,
+        message: bootstrapError
+          ? `taproot-mcp 未就绪: ${bootstrapError}`
+          : formatBackendUnavailable(command, error),
+        installedVersion: resolved.installedVersion,
+        bundledVersion: bundled?.version,
+        pluginVersion,
+        resolvedCommand: command,
+        updateAvailable: Boolean(bundled),
+        managed: resolved.managed,
+      };
     }
   }
 
@@ -927,10 +1342,18 @@ class ProcessExitError extends Error {
   }
 }
 
+function shouldUseShellForCommand(command: string): boolean {
+  if (process.platform !== 'win32') {
+    return false;
+  }
+  const hasSep = command.includes('/') || command.includes('\\');
+  return !(hasSep && /\.exe$/i.test(command));
+}
+
 function runProcess(command: string, args: string[], timeoutMs: number): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     const child = cp.spawn(command, args, {
-      shell: process.platform === 'win32',
+      shell: shouldUseShellForCommand(command),
       windowsHide: true,
     });
     let stdout = '';

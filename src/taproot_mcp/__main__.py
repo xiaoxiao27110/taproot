@@ -9,9 +9,18 @@ import os
 import sys
 from typing import Sequence
 
+from taproot_mcp import __version__
 from taproot_mcp.approvals import CLI_APPROVAL_ENV, ApprovalError, ApprovalStore
 from taproot_mcp.config import ConfigError, load_config
 from taproot_mcp.history import read_history
+from taproot_mcp.ide_install import (
+    DEFAULT_MCP_URL,
+    DEFAULT_SERVER_NAME,
+    SUPPORTED_IDES,
+    InstallError,
+    format_install_report,
+    install_mcp_config,
+)
 from taproot_mcp.server import TaprootTools, build_mcp_server
 from taproot_mcp.transport.pool import TransportPool
 
@@ -22,7 +31,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if not args:
         args = ["serve"]
-    elif args[0].startswith("-") and args[0] not in {"-h", "--help"}:
+    elif args[0].startswith("-") and args[0] not in {"-h", "--help", "-V", "--version"}:
         args = ["serve", *args]
 
     parser = _build_parser()
@@ -37,6 +46,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _history(namespace.config, namespace.node, namespace.limit)
         if namespace.command == "approvals":
             return _approvals(namespace)
+        if namespace.command == "install":
+            return _install(namespace)
         return _serve(namespace.config, namespace.transport, namespace.host, namespace.port)
     except ConfigError as exc:
         print(f"config error: {exc}", file=sys.stderr)
@@ -44,12 +55,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ApprovalError as exc:
         print(f"approval error: {exc}", file=sys.stderr)
         return 2
+    except InstallError as exc:
+        print(f"install error: {exc}", file=sys.stderr)
+        return 2
 
 
 def _build_parser() -> argparse.ArgumentParser:
     """Build the CLI argument parser."""
 
     parser = argparse.ArgumentParser(prog="taproot-mcp")
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"taproot-mcp {__version__}",
+    )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     serve = subparsers.add_parser("serve", help="start the MCP server")
@@ -106,7 +126,52 @@ def _build_parser() -> argparse.ArgumentParser:
     approvals_reject.add_argument("--config", help="path to nodes.yaml")
     approvals_reject.add_argument("id", help="approval id")
 
+    install = subparsers.add_parser(
+        "install",
+        help="write Taproot MCP configuration for supported IDEs",
+    )
+    install.add_argument(
+        "--ide",
+        required=True,
+        choices=[*SUPPORTED_IDES, "all"],
+        help="target IDE (or 'all' to update all detected IDEs)",
+    )
+    install.add_argument(
+        "--url",
+        default=DEFAULT_MCP_URL,
+        help=f"Taproot MCP HTTP endpoint URL (default: {DEFAULT_MCP_URL})",
+    )
+    install.add_argument(
+        "--name",
+        default=DEFAULT_SERVER_NAME,
+        help=f"MCP server entry name (default: {DEFAULT_SERVER_NAME})",
+    )
+    install.add_argument(
+        "--config-path",
+        default=None,
+        help="override target config file path (single IDE only)",
+    )
+    install.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="preview target path and config snippet without writing files",
+    )
+
     return parser
+
+
+def _install(namespace: argparse.Namespace) -> int:
+    """Install Taproot MCP config into one or all detected IDEs."""
+
+    results = install_mcp_config(
+        ide=namespace.ide,
+        url=namespace.url,
+        name=namespace.name,
+        config_path=namespace.config_path,
+        dry_run=namespace.dry_run,
+    )
+    print(format_install_report(results, ide=namespace.ide, dry_run=namespace.dry_run))
+    return 0
 
 
 def _serve(config_path: str | None, transport: str, host: str, port: int) -> int:
