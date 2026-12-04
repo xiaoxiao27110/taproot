@@ -403,6 +403,165 @@ test('dashboard webview renders as a real extension surface and supports core in
   dom.window.close();
 });
 
+test('dashboard webview supports protocol selection, jump host topology, rename sync, and badges', async () => {
+  const html = await readFile(path.join(root, 'test', 'harness.html'), 'utf8');
+  const dom = new JSDOM(html, {
+    url: pathToFileURL(path.join(root, 'test', 'harness.html')).toString(),
+    runScripts: 'dangerously',
+    resources: 'usable',
+    pretendToBeVisual: true,
+  });
+  dom.window.HTMLElement.prototype.scrollIntoView = () => {};
+
+  await waitFor(() => dom.window.document.body.textContent?.includes('taproot-mcp'));
+
+  // Switch to config view and open node 1 & node 2
+  click(dom, '[data-action="showConfig"]');
+  click(dom, '[data-action="toggleConfigNode"][data-id="2"]');
+
+  // Protocol select renders only SSH and Telnet (no POSIX/CLI distinction)
+  const protoSelect2 = dom.window.document.querySelector<HTMLSelectElement>(
+    'select[data-bind="node"][data-id="2"][data-field="protocol"]',
+  );
+  assert(protoSelect2);
+  const protoOptions = [...protoSelect2.options].map((opt) => opt.value);
+  assert.deepEqual(protoOptions, ['ssh', 'telnet']);
+  assert.doesNotMatch(dom.window.document.body.textContent || '', /POSIX|Raw CLI/i);
+
+  // Clicking select does not collapse the card
+  protoSelect2.click();
+  assert(dom.window.document.querySelector<HTMLElement>('[data-node-card-id="2"]')?.classList.contains('open'));
+
+  // Select gpu-node-1 as jump host for gpu-node-2
+  const jumpSelect2 = dom.window.document.querySelector<HTMLSelectElement>(
+    'select[data-bind="node"][data-id="2"][data-field="jumpHost"]',
+  );
+  assert(jumpSelect2);
+  const jumpOptions2 = [...jumpSelect2.options].map((opt) => opt.value);
+  assert(jumpOptions2.includes('gpu-node-1'));
+  assert(!jumpOptions2.includes('gpu-node-2'));
+  jumpSelect2.value = 'gpu-node-1';
+  jumpSelect2.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+
+  const card2AfterJump = dom.window.document.querySelector<HTMLElement>('[data-node-card-id="2"]');
+  assert(card2AfterJump);
+  assert.match(card2AfterJump.textContent || '', /经由 gpu-node-1/);
+
+  // Cycle prevention: gpu-node-1 cannot pick gpu-node-2 as its jump host
+  const jumpSelect1 = dom.window.document.querySelector<HTMLSelectElement>(
+    'select[data-bind="node"][data-id="1"][data-field="jumpHost"]',
+  );
+  assert(jumpSelect1);
+  const jumpOptions1 = [...jumpSelect1.options].map((opt) => opt.value);
+  assert(!jumpOptions1.includes('gpu-node-2'));
+  assert(!jumpOptions1.includes('gpu-node-1'));
+
+  // Rename gpu-node-1 -> bastion-1 and confirm gpu-node-2 jumpHost updates automatically
+  const nameInput1 = dom.window.document.querySelector<HTMLInputElement>(
+    'input[data-bind="node"][data-id="1"][data-field="name"]',
+  );
+  assert(nameInput1);
+  nameInput1.focus();
+  nameInput1.value = 'bastion-1';
+  nameInput1.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  assert.equal(dom.window.document.activeElement, nameInput1);
+  assert.match(
+    dom.window.document.querySelector<HTMLElement>('[data-node-card-id="2"]')?.textContent || '',
+    /经由 bastion-1/,
+  );
+  assert.equal(
+    dom.window.document.querySelector<HTMLSelectElement>(
+      'select[data-bind="node"][data-id="2"][data-field="jumpHost"]',
+    )?.value,
+    'bastion-1',
+  );
+
+  // Switch gpu-node-3 to Telnet: updates port placeholder to 23, label to 登录用户名, badge to TELNET, and excludes it from jump candidates
+  click(dom, '[data-action="toggleConfigNode"][data-id="3"]');
+  const protoSelect3 = dom.window.document.querySelector<HTMLSelectElement>(
+    'select[data-bind="node"][data-id="3"][data-field="protocol"]',
+  );
+  assert(protoSelect3);
+  protoSelect3.value = 'telnet';
+  protoSelect3.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+
+  const card3 = dom.window.document.querySelector<HTMLElement>('[data-node-card-id="3"]');
+  assert(card3);
+  assert.match(card3.querySelector('.protocol-telnet')?.textContent || '', /TELNET/);
+  assert.match(card3.textContent || '', /登录用户名/);
+  assert.equal(
+    card3.querySelector<HTMLInputElement>('input[data-field="port"]')?.placeholder,
+    '23',
+  );
+  assert.match(card3.querySelector('.config-node-summary')?.textContent || '', /23/);
+
+  // Telnet node gpu-node-3 must not appear as a jump candidate in bastion-1
+  const jumpOptions1AfterTelnet = [
+    ...(dom.window.document.querySelector<HTMLSelectElement>(
+      'select[data-bind="node"][data-id="1"][data-field="jumpHost"]',
+    )?.options || []),
+  ].map((opt) => opt.value);
+  assert(!jumpOptions1AfterTelnet.includes('gpu-node-3'));
+
+  // Set gpu-node-3 jumpHost to bastion-1 (SSH jump -> Telnet target)
+  const jumpSelect3 = dom.window.document.querySelector<HTMLSelectElement>(
+    'select[data-bind="node"][data-id="3"][data-field="jumpHost"]',
+  );
+  assert(jumpSelect3);
+  jumpSelect3.value = 'bastion-1';
+  jumpSelect3.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+
+  // Verify detail view renders badges, port 23, and connect commands
+  click(dom, '[data-action="showDetail"]');
+  click(dom, '[data-action="expandAllDetailNodes"]');
+
+  const detailNode2 = dom.window.document.querySelector<HTMLElement>('[data-detail-node="gpu-node-2"]');
+  assert(detailNode2);
+  assert.match(detailNode2.textContent || '', /经由 bastion-1/);
+  assert.match(
+    detailNode2.querySelector('.detail-connect-cmd')?.textContent || '',
+    /ssh -J admin@192\.168\.1\.101:22 -p 22 admin@192\.168\.1\.102/,
+  );
+
+  const detailNode3 = dom.window.document.querySelector<HTMLElement>('[data-detail-node="gpu-node-3"]');
+  assert(detailNode3);
+  assert.match(detailNode3.querySelector('.protocol-telnet')?.textContent || '', /TELNET/);
+  assert.match(detailNode3.textContent || '', /经由 bastion-1/);
+  assert.match(detailNode3.querySelector('.detail-node-head')?.textContent || '', /23/);
+  assert.match(
+    detailNode3.querySelector('.detail-connect-cmd')?.textContent || '',
+    /ssh -t -p 22 admin@192\.168\.1\.101 'telnet 192\.168\.1\.103 23'/,
+  );
+
+  // Detail action buttons for Telnet node work without collapsing the panel
+  const copyBtn3 = detailNode3.querySelector<HTMLElement>('[data-action="copySsh"][data-node="gpu-node-3"]');
+  assert(copyBtn3);
+  assert.match(copyBtn3.textContent || '', /复制连接命令/);
+  copyBtn3.click();
+  await waitFor(() => (dom.window.document.body.textContent || '').includes('已复制连接命令'));
+  assert(dom.window.document.querySelector('[data-detail-node="gpu-node-3"]')?.classList.contains('open'));
+
+  // Context menu for Telnet node adapts copy/open labels
+  dispatchContextMenu(dom, '[data-node-row="gpu-node-3"]');
+  assert.match(dom.window.document.querySelector('.context-menu')?.textContent || '', /在终端中连接/);
+  assert.match(dom.window.document.querySelector('.context-menu')?.textContent || '', /复制连接命令/);
+
+  // Invalid jumpHost (e.g. deleting bastion-1) is preserved with visible red error state instead of silently cleared
+  click(dom, '[data-action="showConfig"]');
+  click(dom, '[data-action="deleteNode"][data-id="1"]');
+  const card2Invalid = dom.window.document.querySelector<HTMLElement>('[data-node-card-id="2"]');
+  assert(card2Invalid);
+  assert(card2Invalid.classList.contains('invalid'));
+  assert.match(card2Invalid.textContent || '', /跳板无效/);
+  assert.match(card2Invalid.querySelector('.field-error')?.textContent || '', /不存在/);
+  assert.equal(
+    card2Invalid.querySelector<HTMLSelectElement>('select[data-field="jumpHost"]')?.value,
+    'bastion-1',
+  );
+
+  dom.window.close();
+});
+
 function click(dom: JSDOM, selector: string): void {
   const element = dom.window.document.querySelector<HTMLElement>(selector);
   assert(element, `missing ${selector}`);

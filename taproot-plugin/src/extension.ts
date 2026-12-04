@@ -8,11 +8,14 @@ import { buildAgentPrompt } from './agentPrompt';
 import {
   DashboardState,
   defaultConfigPath,
+  effectivePort,
+  effectiveProtocol,
   emptyState,
   expandHome,
-  makeSshCommand,
+  makeConnectCommand,
   makeSshpassCommand,
   parseNodesYaml,
+  resolveJumpChain,
   resolveSshConnection,
   serializeNodesYaml,
   stateForSerialization,
@@ -504,10 +507,10 @@ class TaprootDashboard {
     options: { silent?: boolean } = {},
   ): Promise<DashboardState> {
     const state = stateForSerialization(rawState);
-    const targetNodes = nodeName ? state.nodes.filter((node) => node.name === nodeName) : state.nodes;
-    if (nodeName && targetNodes.length === 0) {
+    if (nodeName && !state.nodes.some((node) => node.name === nodeName)) {
       throw new Error(`未找到节点: ${nodeName}`);
     }
+    const targetNodes = nodeName ? collectNodesForCheck(state, nodeName) : state.nodes;
     const checkState = nodeName ? { ...state, nodes: targetNodes } : state;
     const validation = validateState(checkState);
     if (!validation.ok) {
@@ -595,30 +598,42 @@ class TaprootDashboard {
     if (!node) {
       throw new Error('未选择节点');
     }
-    const command = makeSshCommand(state.defaults, node);
-    const connection = resolveSshConnection(state.defaults, node);
+    const protocol = effectiveProtocol(state.defaults, node);
+    const jumpChain = resolveJumpChain(state.defaults, node, state.nodes);
+    const command = makeConnectCommand(state.defaults, node, state.nodes);
+    const connection = resolveSshConnection(state.defaults, node, state.nodes);
     let terminalCommand = command;
     let terminalEnv: Record<string, string> | undefined;
     let message = `终端执行: ${command}`;
 
-    if (connection.password) {
-      const passwordTool = await detectSshPasswordTool();
-      if (passwordTool === 'sshpass') {
-        terminalCommand = `${makeSshpassCommand(state.defaults, node)}; unset SSHPASS`;
-        terminalEnv = { SSHPASS: connection.password };
-        message = `正在用配置密码连接: ${command}`;
-      } else if (passwordTool === 'expect') {
-        const expectScript = await writeExpectSshScript();
-        terminalCommand = `expect ${shellQuote(expectScript)}; unset TAPROOT_SSH_PASSWORD TAPROOT_SSH_PORT TAPROOT_SSH_DESTINATION`;
-        terminalEnv = {
-          TAPROOT_SSH_DESTINATION: connection.destination,
-          TAPROOT_SSH_PASSWORD: connection.password,
-          TAPROOT_SSH_PORT: connection.port,
-        };
-        message = `正在用配置密码连接: ${command}`;
-      } else {
-        message = '已打开 SSH 终端；当前系统没有 sshpass/expect，仍需手动输入密码。建议配置 SSH key。';
+    if (protocol === 'ssh' && jumpChain.length === 0) {
+      if (connection.password) {
+        const passwordTool = await detectSshPasswordTool();
+        if (passwordTool === 'sshpass') {
+          terminalCommand = `${makeSshpassCommand(state.defaults, node, state.nodes)}; unset SSHPASS`;
+          terminalEnv = { SSHPASS: connection.password };
+          message = `正在用配置密码连接: ${command}`;
+        } else if (passwordTool === 'expect') {
+          const expectScript = await writeExpectSshScript();
+          terminalCommand = `expect ${shellQuote(expectScript)}; unset TAPROOT_SSH_PASSWORD TAPROOT_SSH_PORT TAPROOT_SSH_DESTINATION`;
+          terminalEnv = {
+            TAPROOT_SSH_DESTINATION: connection.destination,
+            TAPROOT_SSH_PASSWORD: connection.password,
+            TAPROOT_SSH_PORT: connection.port,
+          };
+          message = `正在用配置密码连接: ${command}`;
+        } else {
+          message = '已打开 SSH 终端；当前系统没有 sshpass/expect，仍需手动输入密码。建议配置 SSH key。';
+        }
       }
+    } else if (protocol === 'telnet') {
+      message = jumpChain.length > 0
+        ? `已打开经由 ${jumpChain.map((item) => item.name).join(' -> ')} 的 Telnet 终端；请按终端提示完成认证`
+        : `已打开 Telnet 终端: ${command}`;
+    } else {
+      message = connection.password
+        ? `已打开跳板 SSH 终端（经由 ${jumpChain.map((item) => item.name).join(' -> ')}）；多跳连接需按提示手动输入密码或使用 SSH key`
+        : `已打开跳板 SSH 终端: ${command}`;
     }
 
     const terminal = vscode.window.createTerminal({
@@ -636,7 +651,7 @@ class TaprootDashboard {
     if (!node) {
       throw new Error('未选择节点');
     }
-    const command = makeSshCommand(state.defaults, node);
+    const command = makeConnectCommand(state.defaults, node, state.nodes);
     await vscode.env.clipboard.writeText(command);
     this.post({ type: 'toast', message: `已复制: ${command}` });
   }
@@ -823,10 +838,23 @@ class TaprootNodeItem extends vscode.TreeItem implements TaprootTreeNode {
     super(node.name, vscode.TreeItemCollapsibleState.None);
     this.nodeName = node.name;
     this.contextValue = 'taprootNode';
-    this.description = `${node.user || state.defaults.user}@${node.host || '未配置'}`;
+    const protocol = effectiveProtocol(state.defaults, node);
+    const port = effectivePort(state.defaults, node);
+    const jumpHost = (node.jumpHost || '').trim();
+    const user = node.user || state.defaults.user;
+    const endpoint = protocol === 'telnet'
+      ? `${node.host || '未配置'}:${port}`
+      : `${user}@${node.host || '未配置'}`;
+    const badges = [
+      protocol === 'telnet' ? '[TELNET]' : undefined,
+      jumpHost ? `via ${jumpHost}` : undefined,
+    ].filter(Boolean);
+    this.description = badges.length > 0 ? `${endpoint} · ${badges.join(' · ')}` : endpoint;
     this.tooltip = [
+      `Protocol: ${protocol.toUpperCase()}`,
       `Host: ${node.host || '未配置'}`,
-      `Port: ${node.port || state.defaults.port || '22'}`,
+      `Port: ${port}`,
+      jumpHost ? `Jump Host: ${jumpHost}` : undefined,
       `Tags: ${node.tags.join(', ') || '-'}`,
       node.error ? `Error: ${node.error}` : undefined,
     ].filter(Boolean).join('\n');
@@ -860,6 +888,31 @@ function requiredState(message: WebviewMessage): DashboardState {
 
 function findNode(state: DashboardState, nodeName: string | undefined) {
   return state.nodes.find((node) => node.name === nodeName) ?? state.nodes[0];
+}
+
+function collectNodesForCheck(state: DashboardState, nodeName: string): DashboardState['nodes'] {
+  const byName = new Map<string, DashboardState['nodes'][number]>();
+  for (const item of state.nodes) {
+    const name = item.name.trim();
+    if (name && !byName.has(name)) {
+      byName.set(name, item);
+    }
+  }
+  const included = new Set<string>();
+  let cursor = state.nodes.find((node) => node.name === nodeName);
+  while (cursor) {
+    const currentName = cursor.name.trim();
+    if (!currentName || included.has(currentName)) {
+      break;
+    }
+    included.add(currentName);
+    const jumpName = (cursor.jumpHost || '').trim();
+    if (!jumpName) {
+      break;
+    }
+    cursor = byName.get(jumpName);
+  }
+  return state.nodes.filter((node) => included.has(node.name.trim()));
 }
 
 class ProcessExitError extends Error {

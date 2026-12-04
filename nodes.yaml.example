@@ -15,3 +15,19 @@ nodes:
     host: 192.168.1.200
     user: dev
     tags: [dev, build]
+  # bastion:
+  #   host: 10.0.0.1
+  #   user: ops
+  #   tags: [bastion]
+  # internal-node:
+  #   host: 10.10.0.21
+  #   jump_host: bastion
+  #   tags: [internal]
+  # core-switch:
+  #   protocol: telnet
+  #   host: 10.10.0.254
+  #   port: 23
+  #   user: admin
+  #   password: "switch-password"
+  #   jump_host: bastion
+  #   tags: [network, switch]

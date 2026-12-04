@@ -122,11 +122,13 @@ body {
 }
 
 button,
-input {
+input,
+select {
   font: inherit;
 }
 
-input:focus {
+input:focus,
+select:focus {
   outline: 1px solid var(--input-focus);
   outline-offset: -1px;
 }
@@ -951,6 +953,7 @@ h1 {
   margin-right: 10px;
 }
 
+.node-card.open .node-connection-fields,
 .node-card.open .node-fields,
 .node-card.open .node-secret-fields,
 .node-card.open > .field {
@@ -965,6 +968,72 @@ h1 {
 .node-card.open .name-row {
   grid-template-columns: 1fr;
   margin-top: 14px;
+}
+
+.node-connection-fields {
+  display: grid;
+  grid-template-columns: .7fr 1.3fr;
+  gap: 13px;
+  margin-bottom: 13px;
+}
+
+.select-input {
+  cursor: pointer;
+}
+
+.input-invalid {
+  border-color: var(--red);
+}
+
+.field-error {
+  color: var(--red);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.protocol-badge {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: .4px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.protocol-telnet {
+  border: 1px solid color-mix(in srgb, var(--yellow) 48%, transparent);
+  background: color-mix(in srgb, var(--yellow) 16%, var(--card-bg));
+  color: color-mix(in srgb, var(--yellow) 86%, var(--fg));
+}
+
+.jump-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  max-width: 180px;
+  overflow: hidden;
+  padding: 1px 6px;
+  border: 1px solid color-mix(in srgb, var(--accent) 34%, transparent);
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--accent) 12%, var(--card-bg));
+  color: var(--icon-accent);
+  font-size: 11px;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.jump-badge .codicon {
+  font-size: 11px;
+  flex: none;
+}
+
+.jump-badge.invalid {
+  border-color: color-mix(in srgb, var(--red) 55%, transparent);
+  background: color-mix(in srgb, var(--red) 14%, var(--card-bg));
+  color: var(--red);
 }
 
 .node-fields {
@@ -1343,6 +1412,34 @@ h1 {
   padding: 8px 0 10px;
   border-top: 1px solid var(--divider);
   background: color-mix(in srgb, var(--panel-bg) 76%, var(--editor-bg));
+}
+
+.detail-connect-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 4px 14px 10px 34px;
+  padding: 8px 10px;
+  border: 1px solid var(--card-border);
+  border-radius: 6px;
+  background: var(--card-bg);
+}
+
+.detail-connect-cmd {
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  color: var(--fg);
+  font-family: "SF Mono", Menlo, Consolas, monospace;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.detail-connect-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
 }
 
 .activity-list {
@@ -1823,10 +1920,16 @@ h1 {
   }
 
   .grid-defaults,
+  .node-connection-fields,
   .node-fields,
   .node-secret-fields,
   .info-grid {
     grid-template-columns: 1fr;
+  }
+
+  .detail-connect-bar {
+    margin-left: 18px;
+    flex-wrap: wrap;
   }
 
   .activity-head {

@@ -13,7 +13,7 @@ from taproot_mcp.approvals import CLI_APPROVAL_ENV, ApprovalError, ApprovalStore
 from taproot_mcp.config import ConfigError, load_config
 from taproot_mcp.history import read_history
 from taproot_mcp.server import TaprootTools, build_mcp_server
-from taproot_mcp.ssh_pool import SSHPool
+from taproot_mcp.transport.pool import TransportPool
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -168,10 +168,10 @@ def _require_cli_approval_enabled() -> None:
 
 
 async def _check(config_path: str | None, timeout: float) -> int:
-    """Run SSH connectivity checks for all configured nodes."""
+    """Run connectivity checks for all configured nodes."""
 
     config = load_config(config_path)
-    pool = SSHPool(config, connect_timeout=timeout)
+    pool = TransportPool(config, connect_timeout=timeout)
     try:
         failures = 0
         for node_name in config.nodes:

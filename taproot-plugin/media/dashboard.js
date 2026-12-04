@@ -110,15 +110,64 @@
         return;
       }
       const oldName = node.name;
-      node[field] = target.value;
-      if (field === 'name' && state.selected === oldName) {
-        state.selected = target.value;
+      const oldTrimmed = (oldName || '').trim();
+      const nextValue = target.value;
+      const nextTrimmed = nextValue.trim();
+      node[field] = nextValue;
+      if (field === 'name') {
+        if (state.selected === oldName) {
+          state.selected = nextValue;
+        }
+        if (oldTrimmed && nextTrimmed && oldTrimmed !== nextTrimmed) {
+          for (const other of state.nodes) {
+            if (other.id === node.id) {
+              continue;
+            }
+            let affected = false;
+            if ((other.jumpHost || '').trim() === oldTrimmed) {
+              other.jumpHost = nextTrimmed;
+              affected = true;
+            }
+            if (affected || state.configOpen[other.id]) {
+              replaceConfigNodeCard(other.id);
+            }
+          }
+        }
       }
       state.dirty = true;
       return;
     }
     if (bind === 'draft') {
       state.drafts[target.dataset.id] = target.value;
+    }
+  });
+
+  document.addEventListener('change', (event) => {
+    const target = event.target;
+    if (!(target instanceof HTMLSelectElement) || !state) {
+      return;
+    }
+    const bind = target.dataset.bind;
+    const field = target.dataset.field;
+    if (bind !== 'node' || !field) {
+      return;
+    }
+    const node = findNodeById(Number(target.dataset.id));
+    if (!node) {
+      return;
+    }
+    if (field === 'protocol') {
+      node.protocol = normalizeProtocol(target.value, 'ssh');
+      state.dirty = true;
+      persist();
+      refreshRelatedConfigCards(node.id);
+      return;
+    }
+    if (field === 'jumpHost') {
+      node.jumpHost = target.value.trim();
+      state.dirty = true;
+      persist();
+      refreshRelatedConfigCards(node.id);
     }
   });
 
@@ -306,14 +355,20 @@
   }
 
   function normalizeState(next, ui) {
+    const defaultProtocol = normalizeProtocol(next && next.defaults && next.defaults.protocol, 'ssh');
+    const defaultJumpHost = next && next.defaults && next.defaults.jumpHost
+      ? String(next.defaults.jumpHost).trim()
+      : '';
     const nodes = (next && Array.isArray(next.nodes) ? next.nodes : []).map((node, index) => ({
       id: node.id || index + 1,
       name: node.name || `node-${index + 1}`,
+      protocol: normalizeProtocol(node.protocol, defaultProtocol),
       host: node.host || '',
       user: node.user || '',
       port: node.port || '',
       pwd: node.pwd || '',
       sudo: node.sudo || '',
+      jumpHost: node.jumpHost ? String(node.jumpHost).trim() : '',
       tags: Array.isArray(node.tags) ? node.tags : [],
       status: node.status || 'inactive',
       error: node.error || '',
@@ -356,10 +411,12 @@
     return {
       configPath: (next && next.configPath) || '',
       defaults: {
+        protocol: defaultProtocol,
         user: next && next.defaults ? next.defaults.user || 'admin' : 'admin',
         port: next && next.defaults ? next.defaults.port || '22' : '22',
         pwd: next && next.defaults ? next.defaults.pwd || '' : '',
         sudo: next && next.defaults ? next.defaults.sudo || '' : '',
+        jumpHost: defaultJumpHost,
         extra: next && next.defaults ? next.defaults.extra || {} : {},
         pwdShow: false,
         sudoShow: false,
@@ -678,6 +735,24 @@
     return true;
   }
 
+  function refreshRelatedConfigCards(changedId) {
+    if (!replaceConfigNodeCard(changedId)) {
+      render({ preserveScroll: true });
+      return;
+    }
+    const changedNode = findNodeById(changedId);
+    const changedName = changedNode ? (changedNode.name || '').trim() : '';
+    for (const item of state.nodes) {
+      if (item.id === changedId) {
+        continue;
+      }
+      const referencesChanged = changedName && (item.jumpHost || '').trim() === changedName;
+      if (state.configOpen[item.id] || referencesChanged) {
+        replaceConfigNodeCard(item.id);
+      }
+    }
+  }
+
   function addNode() {
     const pendingNode = state.pendingNewNodeId ? findNodeById(state.pendingNewNodeId) : null;
     if (pendingNode) {
@@ -694,11 +769,13 @@
     const node = {
       id,
       name: `new-node-${id}`,
+      protocol: 'ssh',
       host: '',
       user: '',
       port: '',
       pwd: '',
       sudo: '',
+      jumpHost: '',
       tags: [],
       status: 'inactive',
       error: '',
@@ -718,6 +795,7 @@
 
   function deleteNode(id) {
     const node = findNodeById(id);
+    const removedName = node ? (node.name || '').trim() : '';
     state.nodes = state.nodes.filter((item) => item.id !== id);
     if (state.pendingNewNodeId === id) {
       state.pendingNewNodeId = 0;
@@ -727,7 +805,14 @@
       state.selected = (state.nodes[0] && state.nodes[0].name) || '';
     }
     state.dirty = true;
+    const affected = removedName
+      ? state.nodes.filter((item) => (item.jumpHost || '').trim() === removedName)
+      : [];
     render({ preserveScroll: true });
+    if (affected.length > 0) {
+      const names = affected.map((item) => item.name || `node-${item.id}`).join('、');
+      showToast(`已删除节点 "${removedName}"；以下节点的跳板机引用已失效：${names}`, 'error');
+    }
   }
 
   function removeTag(id, index) {
@@ -923,26 +1008,33 @@
 
   function renderNodeCard(node) {
     const duplicate = duplicateNames().has(node.name.trim());
-    const fail = node.status === 'error' || !node.host || duplicate;
+    const jumpError = jumpHostIssue(node);
+    const protocol = effectiveProtocol(node);
+    const isTelnet = protocol === 'telnet';
+    const fail = node.status === 'error' || !node.host || duplicate || !!jumpError;
     const open = !!state.configOpen[node.id];
     const meta = statusMeta(node.status);
     if (!open) {
       return `
         <article class="node-card collapsed ${fail ? 'invalid' : ''} ${state.pendingNewNodeId === node.id ? 'pending-new' : ''}" data-node-card-id="${node.id}">
-          ${renderConfigSummary(node, duplicate, meta, open)}
+          ${renderConfigSummary(node, duplicate, meta, open, jumpError)}
         </article>
       `;
     }
     return `
       <article class="node-card open ${fail ? 'invalid' : ''} ${state.pendingNewNodeId === node.id ? 'pending-new' : ''}" data-node-card-id="${node.id}">
-        ${renderConfigSummary(node, duplicate, meta, open)}
+        ${renderConfigSummary(node, duplicate, meta, open, jumpError)}
         <div class="node-fields name-row">
           ${textField('节点名称 *', node.name, 'node', 'name', node.id, 'node-name', duplicate)}
         </div>
+        <div class="node-connection-fields">
+          ${protocolField(node)}
+          ${jumpHostField(node, jumpError)}
+        </div>
         <div class="node-fields">
           ${textField('Host / IP 地址 *', node.host, 'node', 'host', node.id, '192.168.1.x', !node.host)}
-          ${textField('SSH 用户名', node.user, 'node', 'user', node.id, 'xiaoxiao')}
-          ${textField('SSH 端口', node.port, 'node', 'port', node.id, '22')}
+          ${textField(isTelnet ? '登录用户名' : 'SSH 用户名', node.user, 'node', 'user', node.id, 'xiaoxiao')}
+          ${textField(isTelnet ? 'Telnet 端口' : 'SSH 端口', node.port, 'node', 'port', node.id, isTelnet ? '23' : '22')}
         </div>
         <div class="node-secret-fields">
           ${secretField('密码', node.pwd, 'node', 'pwd', `p${node.id}`, '可留空', node.id, !!node.pwd)}
@@ -953,7 +1045,11 @@
     `;
   }
 
-  function renderConfigSummary(node, duplicate, meta, open) {
+  function renderConfigSummary(node, duplicate, meta, open, jumpError = '') {
+    const protocol = effectiveProtocol(node);
+    const jumpHost = (node.jumpHost || '').trim();
+    const stateColor = duplicate || jumpError ? 'var(--red)' : meta.hex;
+    const stateText = duplicate ? '名称重复' : jumpError ? '跳板无效' : meta.text;
     return `
       <div class="config-node-summary-wrap">
         <button class="node-card-collapse" data-action="toggleConfigNode" data-id="${node.id}" aria-label="${open ? '折叠' : '展开'} ${escAttr(node.name)}">
@@ -963,14 +1059,61 @@
           <span class="codicon ${node.tags.includes('dev') ? 'codicon-vm' : 'codicon-server'}" style="font-size:17px;color:var(--icon-accent)"></span>
           <span class="detail-node-main">
             <span class="detail-node-name">${esc(node.name)}</span>
+            ${protocol === 'telnet' ? '<span class="protocol-badge protocol-telnet">TELNET</span>' : ''}
+            ${jumpHost ? `<span class="jump-badge ${jumpError ? 'invalid' : ''}" title="经由跳板机 ${escAttr(jumpHost)}"><span class="codicon codicon-arrow-right"></span>经由 ${esc(jumpHost)}</span>` : ''}
             <span class="detail-node-tags">${node.tags.map((tag) => `<span class="chip small">${esc(tag)}</span>`).join('')}</span>
           </span>
           <span class="detail-node-field"><span>IP</span><strong class="mono">${esc(node.host || '未配置')}</strong></span>
-          <span class="detail-node-field"><span>端口</span><strong>${esc(effectivePort(node) || '22')}</strong></span>
+          <span class="detail-node-field"><span>端口</span><strong>${esc(effectivePort(node))}</strong></span>
           <span class="detail-node-field"><span>用户</span><strong>${esc(effectiveUser(node) || '未配置')}</strong></span>
-          <span class="detail-node-state" style="color:${duplicate ? 'var(--red)' : meta.hex}">${duplicate ? '名称重复' : esc(meta.text)}</span>
+          <span class="detail-node-state" style="color:${stateColor}">${esc(stateText)}</span>
         </button>
         <span title="删除节点" data-action="deleteNode" data-id="${node.id}" class="codicon codicon-trash icon-action"></span>
+      </div>
+    `;
+  }
+
+  function protocolField(node) {
+    const protocol = effectiveProtocol(node);
+    return `
+      <div class="field">
+        <label>连接协议</label>
+        <select class="input select-input" data-bind="node" data-id="${node.id}" data-field="protocol">
+          <option value="ssh" ${protocol === 'ssh' ? 'selected' : ''}>SSH</option>
+          <option value="telnet" ${protocol === 'telnet' ? 'selected' : ''}>Telnet</option>
+        </select>
+      </div>
+    `;
+  }
+
+  function jumpHostField(node, jumpError) {
+    const currentJump = (node.jumpHost || '').trim();
+    const candidates = jumpHostCandidates(node);
+    const hasCurrentInCandidates = !currentJump || candidates.some((item) => item.name.trim() === currentJump);
+    const options = [
+      `<option value="" ${!currentJump ? 'selected' : ''}>直连（无跳板）</option>`,
+      ...candidates.map((item) => {
+        const name = item.name.trim();
+        const hostHint = item.host ? ` (${item.host})` : '';
+        return `<option value="${escAttr(name)}" ${currentJump === name ? 'selected' : ''}>${esc(name)}${esc(hostHint)}</option>`;
+      }),
+    ];
+    if (currentJump && !hasCurrentInCandidates) {
+      options.push(
+        `<option value="${escAttr(currentJump)}" selected>${esc(currentJump)}（无效：${esc(jumpError || '不可用')}）</option>`,
+      );
+    }
+    const active = !!currentJump && !jumpError;
+    const labelHtml = active
+      ? `<div class="field-label-with-dot active"><span class="dot"></span><label>跳板机</label></div>`
+      : `<label>跳板机</label>`;
+    return `
+      <div class="field">
+        ${labelHtml}
+        <select class="input select-input ${jumpError ? 'input-invalid' : ''}" data-bind="node" data-id="${node.id}" data-field="jumpHost">
+          ${options.join('')}
+        </select>
+        ${jumpError ? `<div class="field-error">${esc(jumpError)}</div>` : ''}
       </div>
     `;
   }
@@ -1083,22 +1226,37 @@
     const meta = statusMeta(node.status);
     const activities = recentActivitiesFor(node);
     const open = !!state.detailOpen[node.name];
+    const protocol = effectiveProtocol(node);
+    const jumpHost = (node.jumpHost || '').trim();
+    const jumpError = jumpHostIssue(node);
+    const command = connectCommand(node);
     return `
       <article class="detail-node ${open ? 'open' : ''}" data-detail-node="${escAttr(node.name)}" data-node-row="${escAttr(node.name)}">
         <button class="detail-node-head" data-action="toggleDetailNode" data-node="${escAttr(node.name)}">
           <span class="detail-status-dot" style="background:${meta.hex}"></span>
           <span class="detail-node-main">
             <span class="detail-node-name">${esc(node.name)}</span>
+            ${protocol === 'telnet' ? '<span class="protocol-badge protocol-telnet">TELNET</span>' : ''}
+            ${jumpHost ? `<span class="jump-badge ${jumpError ? 'invalid' : ''}" title="经由跳板机 ${escAttr(jumpHost)}"><span class="codicon codicon-arrow-right"></span>经由 ${esc(jumpHost)}</span>` : ''}
             <span class="detail-node-tags">${node.tags.map((tag) => `<span class="chip small">${esc(tag)}</span>`).join('')}</span>
           </span>
           <span class="detail-node-field"><span>IP</span><strong class="mono">${esc(node.host || '未配置')}</strong></span>
-          <span class="detail-node-field"><span>端口</span><strong>${esc(effectivePort(node) || '22')}</strong></span>
+          <span class="detail-node-field"><span>端口</span><strong>${esc(effectivePort(node))}</strong></span>
           <span class="detail-node-field"><span>用户</span><strong>${esc(effectiveUser(node) || '未配置')}</strong></span>
           <span class="detail-node-state" style="color:${meta.hex}">${esc(meta.text)}</span>
           <span class="detail-node-count">${activities.length} 条操作</span>
           <span class="codicon ${open ? 'codicon-chevron-down' : 'codicon-chevron-right'}"></span>
         </button>
-        ${open ? `<div class="detail-node-body">${activities.length ? `<div class="activity-list">${activities.map(renderActivityItem).join('')}</div>` : renderEmptyActivity()}</div>` : ''}
+        ${open ? `<div class="detail-node-body">
+          <div class="detail-connect-bar">
+            <code class="detail-connect-cmd" title="${escAttr(command)}">${esc(command)}</code>
+            <div class="detail-connect-actions">
+              <button class="button secondary compact" data-action="openTerminal" data-node="${escAttr(node.name)}"><span class="codicon codicon-terminal"></span><span>打开终端</span></button>
+              <button class="button secondary compact" data-action="copySsh" data-node="${escAttr(node.name)}"><span class="codicon codicon-copy"></span><span>复制连接命令</span></button>
+            </div>
+          </div>
+          ${activities.length ? `<div class="activity-list">${activities.map(renderActivityItem).join('')}</div>` : renderEmptyActivity()}
+        </div>` : ''}
       </article>
     `;
   }
@@ -1394,15 +1552,19 @@
     if (!state.ctx) {
       return '';
     }
+    const ctxNode = findNode(state.ctx.name);
+    const isTelnet = ctxNode && effectiveProtocol(ctxNode) === 'telnet';
     const nodeName = escAttr(state.ctx.name);
+    const terminalLabel = isTelnet ? '在终端中连接' : '在终端中 SSH 连接';
+    const copyLabel = isTelnet ? '复制连接命令' : '复制 SSH 命令';
     return `
       <div class="overlay" data-action="closeOverlays"></div>
       <div class="context-menu" style="left:${state.ctx.x}px;top:${state.ctx.y}px">
-        <div class="menu-item" data-action="openTerminal" data-node="${nodeName}"><span class="codicon codicon-terminal"></span>在终端中 SSH 连接</div>
+        <div class="menu-item" data-action="openTerminal" data-node="${nodeName}"><span class="codicon codicon-terminal"></span>${terminalLabel}</div>
         <div class="menu-item" data-action="openConfig" data-node="${nodeName}"><span class="codicon codicon-edit"></span>编辑节点配置</div>
         <div class="menu-item" data-action="refreshNode" data-node="${nodeName}"><span class="codicon codicon-refresh"></span>刷新状态</div>
         <div class="menu-sep"></div>
-        <div class="menu-item" data-action="copySsh" data-node="${nodeName}"><span class="codicon codicon-copy"></span>复制 SSH 命令</div>
+        <div class="menu-item" data-action="copySsh" data-node="${nodeName}"><span class="codicon codicon-copy"></span>${copyLabel}</div>
       </div>
     `;
   }
@@ -1510,38 +1672,214 @@
     return { hex: 'var(--gray)', icon: 'codicon-circle-outline', text: '未激活' };
   }
 
+  function findNodeByTrimmedName(name) {
+    const trimmed = (name || '').trim();
+    if (!trimmed) {
+      return undefined;
+    }
+    return state.nodes.find((node) => (node.name || '').trim() === trimmed);
+  }
+
+  function normalizeProtocol(value, fallback = 'ssh') {
+    if (typeof value === 'string' && value.trim().toLowerCase() === 'telnet') {
+      return 'telnet';
+    }
+    if (typeof value === 'string' && value.trim().toLowerCase() === 'ssh') {
+      return 'ssh';
+    }
+    return fallback;
+  }
+
+  function effectiveProtocol(node) {
+    const defaultProtocol = normalizeProtocol(state && state.defaults && state.defaults.protocol, 'ssh');
+    return normalizeProtocol(node && node.protocol, defaultProtocol);
+  }
+
   function effectiveUser(node) {
     return node.user || state.defaults.user || '';
   }
 
   function effectivePort(node) {
-    return node.port || state.defaults.port || '22';
+    if (node.port && String(node.port).trim()) {
+      return String(node.port).trim();
+    }
+    const defaultProtocol = normalizeProtocol(state && state.defaults && state.defaults.protocol, 'ssh');
+    const protocol = effectiveProtocol(node);
+    const defaultPort = state && state.defaults && state.defaults.port ? String(state.defaults.port).trim() : '';
+    if (protocol === defaultProtocol && defaultPort) {
+      return defaultPort;
+    }
+    return protocol === 'telnet' ? '23' : '22';
+  }
+
+  function wouldCreateJumpCycle(node, candidateName) {
+    const selfName = (node.name || '').trim();
+    const target = (candidateName || '').trim();
+    if (!target) {
+      return false;
+    }
+    if (selfName && target === selfName) {
+      return true;
+    }
+    const visited = new Set(selfName ? [selfName] : []);
+    let cursorName = target;
+    while (cursorName) {
+      if (visited.has(cursorName)) {
+        return true;
+      }
+      visited.add(cursorName);
+      const cursor = findNodeByTrimmedName(cursorName);
+      if (!cursor) {
+        return false;
+      }
+      cursorName = (cursor.jumpHost || '').trim();
+    }
+    return false;
+  }
+
+  function jumpHostIssue(node) {
+    const jump = (node.jumpHost || '').trim();
+    if (!jump) {
+      return '';
+    }
+    const selfName = (node.name || '').trim();
+    if (selfName && jump === selfName) {
+      return '跳板机不能指向自身';
+    }
+    const target = findNodeByTrimmedName(jump);
+    if (!target) {
+      return `跳板机 "${jump}" 不存在`;
+    }
+    if (effectiveProtocol(target) !== 'ssh') {
+      return `跳板机 "${jump}" 为 Telnet 节点，仅 SSH 节点可作为跳板机`;
+    }
+    if (wouldCreateJumpCycle(node, jump)) {
+      return '跳板机配置存在环路';
+    }
+    return '';
+  }
+
+  function jumpHostCandidates(node) {
+    const seen = new Set();
+    const result = [];
+    for (const item of state.nodes) {
+      if (item.id === node.id) {
+        continue;
+      }
+      const name = (item.name || '').trim();
+      if (!name || seen.has(name)) {
+        continue;
+      }
+      if (effectiveProtocol(item) !== 'ssh') {
+        continue;
+      }
+      if (wouldCreateJumpCycle(node, name)) {
+        continue;
+      }
+      seen.add(name);
+      result.push(item);
+    }
+    return result;
+  }
+
+  function resolveJumpChain(node) {
+    const chain = [];
+    const visited = new Set();
+    const selfName = (node.name || '').trim();
+    if (selfName) {
+      visited.add(selfName);
+    }
+    let current = node;
+    while (current) {
+      const jumpName = (current.jumpHost || '').trim();
+      if (!jumpName || visited.has(jumpName)) {
+        break;
+      }
+      const jumpNode = findNodeByTrimmedName(jumpName);
+      if (!jumpNode || effectiveProtocol(jumpNode) !== 'ssh') {
+        break;
+      }
+      visited.add(jumpName);
+      chain.push(jumpNode);
+      current = jumpNode;
+    }
+    chain.reverse();
+    return chain;
+  }
+
+  function shellQuote(value) {
+    const text = String(value ?? '');
+    if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(text)) {
+      return text;
+    }
+    return `'${text.replace(/'/g, `'\\''`)}'`;
+  }
+
+  function formatJumpHops(chain) {
+    return chain
+      .map((hop) => {
+        const user = effectiveUser(hop);
+        const port = effectivePort(hop);
+        const target = user ? `${user}@${hop.host}` : hop.host;
+        return `${target}:${port}`;
+      })
+      .join(',');
+  }
+
+  function connectCommand(node) {
+    const protocol = effectiveProtocol(node);
+    const port = effectivePort(node);
+    const jumpChain = resolveJumpChain(node);
+    if (protocol === 'telnet') {
+      const telnetCmd = `telnet ${shellQuote(node.host || '<host>')} ${shellQuote(port)}`;
+      if (!jumpChain.length) {
+        return telnetCmd;
+      }
+      const lastJump = jumpChain[jumpChain.length - 1];
+      const outerJumps = jumpChain.slice(0, -1);
+      const lastUser = effectiveUser(lastJump);
+      const lastDest = lastUser ? `${lastUser}@${lastJump.host}` : lastJump.host;
+      const parts = ['ssh', '-t'];
+      if (outerJumps.length) {
+        parts.push('-J', shellQuote(formatJumpHops(outerJumps)));
+      }
+      parts.push('-p', shellQuote(effectivePort(lastJump)), shellQuote(lastDest), shellQuote(telnetCmd));
+      return parts.join(' ');
+    }
+    const user = effectiveUser(node);
+    const destination = user ? `${user}@${node.host || '<host>'}` : (node.host || '<host>');
+    if (jumpChain.length) {
+      return `ssh -J ${shellQuote(formatJumpHops(jumpChain))} -p ${shellQuote(port)} ${shellQuote(destination)}`;
+    }
+    return `ssh -p ${shellQuote(port)} ${shellQuote(destination)}`;
   }
 
   function sshCommand(node) {
-    const user = effectiveUser(node);
-    const destination = user ? `${user}@${node.host}` : node.host;
-    return `ssh -p ${effectivePort(node)} ${destination}`;
+    return connectCommand(node);
   }
 
   function toWireState() {
     return {
       configPath: state.configPath,
       defaults: {
+        protocol: state.defaults.protocol || 'ssh',
         user: state.defaults.user,
         port: state.defaults.port,
         pwd: state.defaults.pwd,
         sudo: state.defaults.sudo,
+        jumpHost: state.defaults.jumpHost || '',
         extra: state.defaults.extra || {},
       },
       nodes: state.nodes.map((node) => ({
         id: node.id,
         name: node.name,
+        protocol: effectiveProtocol(node),
         host: node.host,
         user: node.user,
         port: node.port,
         pwd: node.pwd,
         sudo: node.sudo,
+        jumpHost: (node.jumpHost || '').trim(),
         tags: node.tags,
         status: node.status,
         error: node.error,
@@ -1604,7 +1942,14 @@
       return;
     }
     if (message.type === 'copySsh' || message.type === 'openTerminal') {
-      setTimeout(() => receive({ type: 'toast', message: message.type === 'copySsh' ? '已复制 SSH 命令' : '终端执行 SSH 命令' }), 40);
+      const targetNode = message.state && Array.isArray(message.state.nodes)
+        ? message.state.nodes.find((item) => item.name === message.nodeName)
+        : null;
+      const isTelnet = targetNode && targetNode.protocol === 'telnet';
+      const toastMsg = message.type === 'copySsh'
+        ? (isTelnet ? '已复制连接命令' : '已复制 SSH 命令')
+        : (isTelnet ? '终端执行连接命令' : '终端执行 SSH 命令');
+      setTimeout(() => receive({ type: 'toast', message: toastMsg }), 40);
       return;
     }
     if (message.type === 'copyAgentPrompt') {
@@ -1616,14 +1961,14 @@
   function mockState() {
     return {
       configPath: '/tmp/taproot-nodes.localhost.yaml',
-      defaults: { user: 'admin', port: '22', pwd: '', sudo: '', extra: { key: '~/.ssh/id_rsa' } },
+      defaults: { protocol: 'ssh', user: 'admin', port: '22', pwd: '', sudo: '', jumpHost: '', extra: { key: '~/.ssh/id_rsa' } },
       backend: { connected: true, message: 'taproot-mcp 已连接' },
       server: { running: true, url: 'http://127.0.0.1:8765/mcp' },
       nodes: [
-        { id: 1, name: 'gpu-node-1', host: '192.168.1.101', user: '', port: '', pwd: '', sudo: '', tags: ['gpu', 'h200', 'vllm'], status: 'online', extra: {} },
-        { id: 2, name: 'gpu-node-2', host: '192.168.1.102', user: '', port: '', pwd: '', sudo: '', tags: ['gpu', 'h200', 'vllm'], status: 'online', extra: {} },
-        { id: 3, name: 'gpu-node-3', host: '192.168.1.103', user: '', port: '', pwd: '', sudo: '', tags: ['gpu', 'h200', 'vllm'], status: 'error', error: 'Connection refused', extra: {} },
-        { id: 4, name: 'dev-vm', host: '192.168.1.200', user: 'deploy', port: '2222', pwd: '', sudo: '', tags: ['dev', 'build'], status: 'warn', extra: {} },
+        { id: 1, name: 'gpu-node-1', protocol: 'ssh', host: '192.168.1.101', user: '', port: '', pwd: '', sudo: '', jumpHost: '', tags: ['gpu', 'h200', 'vllm'], status: 'online', extra: {} },
+        { id: 2, name: 'gpu-node-2', protocol: 'ssh', host: '192.168.1.102', user: '', port: '', pwd: '', sudo: '', jumpHost: '', tags: ['gpu', 'h200', 'vllm'], status: 'online', extra: {} },
+        { id: 3, name: 'gpu-node-3', protocol: 'ssh', host: '192.168.1.103', user: '', port: '', pwd: '', sudo: '', jumpHost: '', tags: ['gpu', 'h200', 'vllm'], status: 'error', error: 'Connection refused', extra: {} },
+        { id: 4, name: 'dev-vm', protocol: 'ssh', host: '192.168.1.200', user: 'deploy', port: '2222', pwd: '', sudo: '', jumpHost: '', tags: ['dev', 'build'], status: 'warn', extra: {} },
       ],
       activities: [
         {

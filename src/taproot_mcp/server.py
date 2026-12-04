@@ -10,7 +10,6 @@ import os
 import posixpath
 import re
 import shlex
-import stat
 import textwrap
 import uuid
 from collections.abc import Awaitable, Callable
@@ -19,15 +18,19 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-import asyncssh
 from mcp.server.fastmcp import FastMCP
 
 from taproot_mcp.config import ClusterConfig, load_config
 from taproot_mcp.history import append_tool_history
 from taproot_mcp.models import Envelope, error_result, make_envelope, ok_result
 from taproot_mcp.sessions import SessionManager
-from taproot_mcp.ssh_pool import SSHPool
 from taproot_mcp.targeting import resolve_target
+from taproot_mcp.transport.base import (
+    NodeTransport,
+    RemoteStat,
+    TransportNotSupportedError,
+)
+from taproot_mcp.transport.pool import TransportPool
 
 
 MAX_READ_FILE_BYTES = 1024 * 1024
@@ -99,19 +102,20 @@ class RemotePath:
 class TaprootTools:
     """Tool handler object used by MCP registration and direct tests."""
 
-    def __init__(self, config: ClusterConfig, pool: SSHPool | None = None) -> None:
+    def __init__(self, config: ClusterConfig, pool: TransportPool | None = None) -> None:
         """Create tool handlers for one cluster config."""
 
         self.config = config
-        self.pool = pool or SSHPool(config)
+        self.pool = pool or TransportPool(config)
         self.sessions = SessionManager(config, self.pool)
         self._home_cache: dict[str, str] = {}
         self._config_digest = _config_digest(config)
         self._config_lock = asyncio.Lock()
 
     async def aclose(self) -> None:
-        """Close network resources held by the tool handlers."""
+        """Close active native sessions and network resources held by the tool handlers."""
 
+        await self.sessions.aclose()
         await self.pool.close()
 
     async def cluster_nodes(self) -> dict[str, Any]:
@@ -155,6 +159,16 @@ class TaprootTools:
             details["_risk"] = risk
 
         async def op(node: str) -> dict[str, Any]:
+            transport = await self._get_transport(node)
+            if transport is not None and not transport.capabilities.posix_shell:
+                if cwd:
+                    raise TransportNotSupportedError(
+                        f"node '{node}' is in non-POSIX CLI mode; 'cwd' is not supported"
+                    )
+                if sudo:
+                    raise TransportNotSupportedError(
+                        f"node '{node}' is in non-POSIX CLI mode; 'sudo' is not supported"
+                    )
             actual = command
             if cwd:
                 actual = f"cd {shlex.quote(cwd)} && {actual}"
@@ -192,6 +206,7 @@ class TaprootTools:
         details = {"path": path}
 
         async def op(node: str) -> dict[str, Any]:
+            transport = await self._require_file_ops(node)
             remote = await self._authorize_remote_path(
                 tool="cluster_read_file",
                 target=target,
@@ -199,11 +214,11 @@ class TaprootTools:
                 path=path,
                 access="read",
                 details=details,
+                transport=transport,
             )
             if isinstance(remote, dict):
                 return remote
-            async with self.pool.sftp(node) as sftp:
-                data = await _read_remote_bytes(sftp, remote.path, max_bytes=MAX_READ_FILE_BYTES)
+            data = await transport.read_bytes(remote.path, max_bytes=MAX_READ_FILE_BYTES)
             return _with_risk(
                 ok_result(content=data.decode("utf-8", errors="replace"), size=len(data)),
                 remote.risk,
@@ -237,6 +252,7 @@ class TaprootTools:
         details = {"path": path, "backup": backup, "sudo": sudo}
 
         async def op(node: str) -> dict[str, Any]:
+            transport = await self._require_file_ops(node)
             remote = await self._authorize_remote_path(
                 tool="cluster_edit_file",
                 target=target,
@@ -245,45 +261,45 @@ class TaprootTools:
                 access="write",
                 details=details,
                 sudo=sudo,
+                transport=transport,
             )
             if isinstance(remote, dict):
                 return remote
-            async with self.pool.sftp(node) as sftp:
-                original = await _read_remote_bytes(sftp, remote.path)
-                text = original.decode("utf-8", errors="replace")
-                count = text.count(old_str)
-                if count == 0:
-                    return _with_risk(error_result("old_str was not found"), remote.risk)
-                if count > 1:
+            original = await transport.read_bytes(remote.path)
+            text = original.decode("utf-8", errors="replace")
+            count = text.count(old_str)
+            if count == 0:
+                return _with_risk(error_result("old_str was not found"), remote.risk)
+            if count > 1:
+                return _with_risk(
+                    error_result("old_str is not unique; provide more context"),
+                    remote.risk,
+                )
+
+            updated = text.replace(old_str, new_str, 1).encode("utf-8")
+            backup_path = None
+            if backup:
+                backup_path = await self._create_backup(
+                    node=node,
+                    source_path=remote.path,
+                    transport=transport,
+                    data=original,
+                )
+
+            if sudo:
+                tmp_path = f"/tmp/taproot-edit-{uuid.uuid4().hex}"
+                await transport.write_bytes(tmp_path, updated)
+                cmd, input_data = self._sudo_command(
+                    node, f"mv {shlex.quote(tmp_path)} {shlex.quote(remote.path)}", sudo_password
+                )
+                result = await self.pool.run(node, cmd, input_data=input_data, timeout=30)
+                if result.exit_status != 0:
                     return _with_risk(
-                        error_result("old_str is not unique; provide more context"),
+                        error_result(_command_detail(result, "failed to write file")),
                         remote.risk,
                     )
-
-                updated = text.replace(old_str, new_str, 1).encode("utf-8")
-                backup_path = None
-                if backup:
-                    backup_path = await self._create_backup(
-                        node=node,
-                        source_path=remote.path,
-                        sftp=sftp,
-                        data=original,
-                    )
-
-                if sudo:
-                    tmp_path = f"/tmp/taproot-edit-{uuid.uuid4().hex}"
-                    await _write_remote_bytes(sftp, tmp_path, updated)
-                    cmd, input_data = self._sudo_command(
-                        node, f"mv {shlex.quote(tmp_path)} {shlex.quote(remote.path)}", sudo_password
-                    )
-                    result = await self.pool.run(node, cmd, input_data=input_data, timeout=30)
-                    if result.exit_status != 0:
-                        return _with_risk(
-                            error_result(_command_detail(result, "failed to write file")),
-                            remote.risk,
-                        )
-                else:
-                    await _write_remote_bytes(sftp, remote.path, updated)
+            else:
+                await transport.write_bytes(remote.path, updated)
 
             return _with_risk(ok_result(changed=True, backup_path=backup_path), remote.risk)
 
@@ -308,6 +324,7 @@ class TaprootTools:
         details = {"path": path, "bytes": len(data), "backup": backup, "content": content}
 
         async def op(node: str) -> dict[str, Any]:
+            transport = await self._require_file_ops(node)
             remote = await self._authorize_remote_path(
                 tool="cluster_write_file",
                 target=target,
@@ -315,22 +332,22 @@ class TaprootTools:
                 path=path,
                 access="write",
                 details=details,
+                transport=transport,
             )
             if isinstance(remote, dict):
                 return remote
-            async with self.pool.sftp(node) as sftp:
-                await _mkdir_p(sftp, _remote_parent(remote.path))
-                attrs = await _try_stat(sftp, remote.path)
-                backup_path = None
-                if backup and attrs is not None:
-                    old_data = await _read_remote_bytes(sftp, remote.path)
-                    backup_path = await self._create_backup(
-                        node=node,
-                        source_path=remote.path,
-                        sftp=sftp,
-                        data=old_data,
-                    )
-                await _write_remote_bytes(sftp, remote.path, data)
+            await transport.mkdir_p(_remote_parent(remote.path))
+            attrs = await _try_stat_transport(transport, remote.path)
+            backup_path = None
+            if backup and attrs is not None:
+                old_data = await transport.read_bytes(remote.path)
+                backup_path = await self._create_backup(
+                    node=node,
+                    source_path=remote.path,
+                    transport=transport,
+                    data=old_data,
+                )
+            await transport.write_bytes(remote.path, data)
             return _with_risk(
                 ok_result(bytes_written=len(data), backup_path=backup_path),
                 remote.risk,
@@ -354,6 +371,7 @@ class TaprootTools:
         details = {"path": path}
 
         async def op(node: str) -> dict[str, Any]:
+            transport = await self._require_file_ops(node)
             remote = await self._authorize_remote_path(
                 tool="cluster_list_dir",
                 target=target,
@@ -361,22 +379,19 @@ class TaprootTools:
                 path=path,
                 access="read",
                 details=details,
+                transport=transport,
             )
             if isinstance(remote, dict):
                 return remote
-            entries: list[dict[str, Any]] = []
-            async with self.pool.sftp(node) as sftp:
-                async for entry in sftp.scandir(remote.path):
-                    name = _to_text(entry.filename)
-                    attrs = entry.attrs
-                    permissions = attrs.permissions or 0
-                    entries.append(
-                        {
-                            "name": name,
-                            "type": "dir" if stat.S_ISDIR(permissions) else "file",
-                            "size": int(attrs.size or 0),
-                        }
-                    )
+            dir_entries = await transport.list_dir(remote.path)
+            entries = [
+                {
+                    "name": entry.name,
+                    "type": "dir" if entry.is_dir else "file",
+                    "size": entry.size,
+                }
+                for entry in dir_entries
+            ]
             return _with_risk(ok_result(entries=entries), remote.risk)
 
         return await self._recorded_on_targets(
@@ -397,6 +412,7 @@ class TaprootTools:
         details = {"pattern": pattern, "path": path}
 
         async def op(node: str) -> dict[str, Any]:
+            transport = await self._require_file_ops(node)
             remote = await self._authorize_remote_path(
                 tool="cluster_glob",
                 target=target,
@@ -404,6 +420,7 @@ class TaprootTools:
                 path=path,
                 access="read",
                 details=details,
+                transport=transport,
             )
             if isinstance(remote, dict):
                 return remote
@@ -418,21 +435,20 @@ class TaprootTools:
             lines = [line for line in result.stdout.splitlines() if line]
             truncated = len(lines) > 200
             matches: list[dict[str, Any]] = []
-            async with self.pool.sftp(node) as sftp:
-                for found_path in lines[:200]:
-                    attrs = await _try_stat(sftp, found_path)
-                    if attrs is None:
-                        continue
-                    modified = datetime.fromtimestamp(
-                        float(attrs.mtime or 0), timezone.utc
-                    ).isoformat()
-                    matches.append(
-                        {
-                            "path": found_path,
-                            "size": int(attrs.size or 0),
-                            "modified": modified,
-                        }
-                    )
+            for found_path in lines[:200]:
+                attrs = await _try_stat_transport(transport, found_path)
+                if attrs is None:
+                    continue
+                modified = datetime.fromtimestamp(
+                    float(attrs.mtime or 0), timezone.utc
+                ).isoformat()
+                matches.append(
+                    {
+                        "path": found_path,
+                        "size": int(attrs.size or 0),
+                        "modified": modified,
+                    }
+                )
 
             payload = ok_result(matches=matches)
             if truncated:
@@ -457,6 +473,11 @@ class TaprootTools:
         script = _system_info_script()
 
         async def op(node: str) -> dict[str, Any]:
+            transport = await self._get_transport(node)
+            if transport is not None and not transport.capabilities.posix_shell:
+                raise TransportNotSupportedError(
+                    f"node '{node}' is in non-POSIX CLI mode; cluster_system_info is not supported"
+                )
             result = await self.pool.run(node, script, timeout=30)
             if result.exit_status != 0:
                 return error_result(_command_detail(result, "system info failed"))
@@ -509,6 +530,11 @@ class TaprootTools:
             return ok_result(active=active, detail=result.stdout.strip() or result.stderr.strip())
 
         async def op(node: str) -> dict[str, Any]:
+            transport = await self._get_transport(node)
+            if transport is not None and not transport.capabilities.posix_shell:
+                raise TransportNotSupportedError(
+                    f"node '{node}' is in non-POSIX CLI mode; cluster_service is not supported"
+                )
             if action == "status":
                 return await status_op(node)
             command = f"systemctl {action} {shlex.quote(service)}"
@@ -559,6 +585,7 @@ class TaprootTools:
         }
 
         async def op(node: str) -> dict[str, Any]:
+            transport = await self._require_file_ops(node)
             remote = await self._authorize_remote_path(
                 tool="cluster_upload",
                 target=target,
@@ -567,6 +594,7 @@ class TaprootTools:
                 access="write",
                 details=details,
                 sudo=sudo,
+                transport=transport,
             )
             if isinstance(remote, dict):
                 return remote
@@ -588,11 +616,10 @@ class TaprootTools:
             tmp_path = posixpath.join(tmp_dir, f"taproot-upload-{uuid.uuid4().hex}-{local.name}")
             backup_path = None
             try:
-                async with self.pool.sftp(node) as sftp:
-                    await _mkdir_p(sftp, tmp_dir)
-                    if not sudo:
-                        await _mkdir_p(sftp, _remote_parent(remote.path))
-                    await sftp.put(str(local), tmp_path, recurse=is_dir)
+                await transport.mkdir_p(tmp_dir)
+                if not sudo:
+                    await transport.mkdir_p(_remote_parent(remote.path))
+                await transport.upload(local, tmp_path, recurse=is_dir)
 
                 exists = await self._remote_exists(node, remote.path, sudo, sudo_password)
                 if backup and exists:
@@ -670,6 +697,7 @@ class TaprootTools:
         details = {"remote_path": remote_path, "local_path": str(base)}
 
         async def op(node: str) -> dict[str, Any]:
+            transport = await self._require_file_ops(node)
             remote = await self._authorize_remote_path(
                 tool="cluster_download",
                 target=target,
@@ -677,21 +705,21 @@ class TaprootTools:
                 path=remote_path,
                 access="read",
                 details=details,
+                transport=transport,
             )
             if isinstance(remote, dict):
                 return remote
             basename = posixpath.basename(remote.path.rstrip("/")) or "download"
-            async with self.pool.sftp(node) as sftp:
-                attrs = await sftp.stat(remote.path)
-                is_dir = stat.S_ISDIR(attrs.permissions or 0)
-                if multi:
-                    destination = base / node / basename
-                elif base.exists() and base.is_dir():
-                    destination = base / basename
-                else:
-                    destination = base
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                await sftp.get(remote.path, str(destination), recurse=is_dir)
+            attrs = await transport.stat(remote.path)
+            is_dir = attrs.is_dir
+            if multi:
+                destination = base / node / basename
+            elif base.exists() and base.is_dir():
+                destination = base / basename
+            else:
+                destination = base
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            await transport.download(remote.path, destination, recurse=is_dir)
 
             digest, total_bytes, file_count = _local_digest(destination)
             payload = ok_result(local_path=str(destination), bytes=total_bytes, sha256=digest)
@@ -935,6 +963,25 @@ print(digest.hexdigest())
         result = await self.pool.run(node, command, input_data=input_data, timeout=30)
         return result.exit_status == 0
 
+    async def _get_transport(self, node: str) -> NodeTransport | None:
+        """Return the transport for a node if the configured pool supports get()."""
+
+        getter = getattr(self.pool, "get", None)
+        if getter is None:
+            return None
+        return await getter(node)
+
+    async def _require_file_ops(self, node: str) -> NodeTransport:
+        """Return a node transport and verify it supports file operations."""
+
+        transport = await self.pool.get(node)
+        if not transport.capabilities.file_ops:
+            raise TransportNotSupportedError(
+                f"node '{node}' is in non-POSIX CLI mode; file operations are not supported. "
+                "Use cluster_exec or cluster_session_* instead."
+            )
+        return transport
+
     async def _authorize_remote_path(
         self,
         *,
@@ -945,10 +992,11 @@ print(digest.hexdigest())
         access: str,
         details: dict[str, Any],
         sudo: bool = False,
+        transport: NodeTransport | None = None,
     ) -> RemotePath | dict[str, Any]:
         """Resolve and authorize an agent-supplied remote path."""
 
-        remote = await self._resolve_remote_path(node, path)
+        remote = await self._resolve_remote_path(node, path, transport=transport)
         denied = self._denied_home_path(remote)
         if denied is not None:
             return error_result(denied)
@@ -968,27 +1016,29 @@ print(digest.hexdigest())
             risk=risk,
         )
 
-    async def _resolve_remote_path(self, node: str, path: str) -> RemotePath:
+    async def _resolve_remote_path(
+        self, node: str, path: str, *, transport: NodeTransport | None = None
+    ) -> RemotePath:
         """Resolve a remote path against the node home and nearest existing parent."""
 
         if path.startswith("~") and path not in {"~"} and not path.startswith("~/"):
             raise ValueError("only ~ and ~/ paths are supported; ~user paths are not allowed")
+        resolved_transport = transport or await self.pool.get(node)
         home = await self._remote_home(node)
         raw_path = _expand_remote_user_path(path, home)
         candidate = raw_path
         missing: list[str] = []
-        async with self.pool.sftp(node) as sftp:
-            while True:
-                try:
-                    real_existing = await sftp.realpath(candidate)
-                    break
-                except (asyncssh.SFTPNoSuchFile, asyncssh.SFTPNoSuchPath, FileNotFoundError):
-                    parent = posixpath.dirname(candidate.rstrip("/")) or "/"
-                    if parent == candidate:
-                        raise ValueError(f"failed to resolve remote path: {path}")
-                    missing.append(posixpath.basename(candidate.rstrip("/")))
-                    candidate = parent
-            real_path = _to_text(real_existing)
+        while True:
+            try:
+                real_existing = await resolved_transport.realpath(candidate)
+                break
+            except FileNotFoundError:
+                parent = posixpath.dirname(candidate.rstrip("/")) or "/"
+                if parent == candidate:
+                    raise ValueError(f"failed to resolve remote path: {path}")
+                missing.append(posixpath.basename(candidate.rstrip("/")))
+                candidate = parent
+        real_path = real_existing
         for part in reversed([part for part in missing if part]):
             real_path = posixpath.join(real_path, part)
         real_path = posixpath.normpath(real_path)
@@ -1035,7 +1085,7 @@ print(digest.hexdigest())
         *,
         node: str,
         source_path: str,
-        sftp: asyncssh.SFTPClient | None = None,
+        transport: NodeTransport | None = None,
         data: bytes | None = None,
         sudo: bool = False,
         sudo_password: str | None = None,
@@ -1046,8 +1096,8 @@ print(digest.hexdigest())
         home = await self._remote_home(node)
         backup_path = self._backup_path_for(home, source_path)
         backup_dir = posixpath.dirname(backup_path)
-        if sftp is not None:
-            await _mkdir_p(sftp, backup_dir)
+        if transport is not None:
+            await transport.mkdir_p(backup_dir)
         else:
             mkdir = f"mkdir -p {shlex.quote(backup_dir)}"
             result = await self.pool.run(node, mkdir, timeout=30)
@@ -1055,9 +1105,9 @@ print(digest.hexdigest())
                 raise ValueError(_command_detail(result, "failed to create backup directory"))
 
         if data is not None:
-            if sftp is None:
-                raise ValueError("sftp is required when backing up in-memory data")
-            await _write_remote_bytes(sftp, backup_path, data)
+            if transport is None:
+                raise ValueError("transport is required when backing up in-memory data")
+            await transport.write_bytes(backup_path, data)
         elif move:
             command = f"mv {shlex.quote(source_path)} {shlex.quote(backup_path)}"
             input_data = None
@@ -1076,10 +1126,10 @@ print(digest.hexdigest())
             if result.exit_status != 0:
                 raise ValueError(_command_detail(result, "failed to create backup"))
         else:
-            if sftp is None:
-                raise ValueError("sftp is required for non-sudo backups")
-            original = await _read_remote_bytes(sftp, source_path)
-            await _write_remote_bytes(sftp, backup_path, original)
+            if transport is None:
+                raise ValueError("transport is required for non-sudo backups")
+            original = await transport.read_bytes(source_path)
+            await transport.write_bytes(backup_path, original)
 
         await self._prune_backups(node, backup_dir)
         return backup_path
@@ -1200,9 +1250,11 @@ for parsed, path in items:
             "nodes": [
                 {
                     "name": node.name,
+                    "protocol": node.protocol,
                     "host": node.host,
                     "user": node.user,
                     "port": node.port,
+                    "jump_host": node.jump_host,
                     "tags": node.tags,
                     "auth": {
                         "key": node.key is not None,
@@ -1245,58 +1297,15 @@ def build_mcp_server(
     return mcp
 
 
-async def _read_remote_bytes(
-    sftp: asyncssh.SFTPClient, path: str, max_bytes: int | None = None
-) -> bytes:
-    """Read a remote file with an optional size limit."""
-
-    attrs = await sftp.stat(path)
-    size = int(attrs.size or 0)
-    if max_bytes is not None and size > max_bytes:
-        raise ValueError(
-            f"file is {size} bytes, above {max_bytes} byte limit; "
-            "use cluster_exec with tail/sed to read a slice"
-        )
-    async with sftp.open(path, "rb", encoding=None) as remote:
-        data = await remote.read()
-    if isinstance(data, str):
-        return data.encode("utf-8")
-    return data
-
-
-async def _write_remote_bytes(sftp: asyncssh.SFTPClient, path: str, data: bytes) -> None:
-    """Write bytes to a remote path via SFTP."""
-
-    async with sftp.open(path, "wb", encoding=None) as remote:
-        await remote.write(data)
-
-
-async def _try_stat(sftp: asyncssh.SFTPClient, path: str) -> asyncssh.SFTPAttrs | None:
-    """Return remote stat attrs, or None when the path does not exist."""
+async def _try_stat_transport(
+    transport: NodeTransport, path: str
+) -> RemoteStat | None:
+    """Return remote stat metadata, or None when the path does not exist."""
 
     try:
-        return await sftp.stat(path)
-    except (asyncssh.SFTPNoSuchFile, asyncssh.SFTPNoSuchPath, FileNotFoundError):
+        return await transport.stat(path)
+    except FileNotFoundError:
         return None
-
-
-async def _mkdir_p(sftp: asyncssh.SFTPClient, path: str) -> None:
-    """Create remote directories recursively via SFTP."""
-
-    if not path or path == "/":
-        return
-    current = "/" if path.startswith("/") else ""
-    for part in [part for part in path.split("/") if part]:
-        current = posixpath.join(current, part) if current else part
-        try:
-            await sftp.mkdir(current)
-        except asyncssh.SFTPFailure:
-            attrs = await _try_stat(sftp, current)
-            if attrs is None or not stat.S_ISDIR(attrs.permissions or 0):
-                raise
-        except asyncssh.SFTPError as exc:
-            if "File exists" not in str(exc):
-                raise
 
 
 def _remote_parent(path: str) -> str:
@@ -1542,8 +1551,8 @@ print(
     return "python3 - <<'PY'\n" + textwrap.dedent(python).strip() + "\nPY"
 
 
-def _command_detail(result: asyncssh.SSHCompletedProcess, fallback: str) -> str:
-    """Return a readable detail from an SSH command result."""
+def _command_detail(result: Any, fallback: str) -> str:
+    """Return a readable detail from a command result."""
 
     detail = result.stderr.strip() or result.stdout.strip()
     if detail:
@@ -1551,8 +1560,8 @@ def _command_detail(result: asyncssh.SSHCompletedProcess, fallback: str) -> str:
     return f"{fallback} (exit {_exit_status(result)})"
 
 
-def _exit_status(result: asyncssh.SSHCompletedProcess) -> int:
-    """Normalize AsyncSSH exit status."""
+def _exit_status(result: Any) -> int:
+    """Normalize command exit status."""
 
     return int(result.exit_status if result.exit_status is not None else -1)
 
@@ -1564,11 +1573,3 @@ def _format_exception(exc: Exception) -> str:
         return "timeout"
     text = str(exc)
     return text or exc.__class__.__name__
-
-
-def _to_text(value: bytes | str) -> str:
-    """Convert SFTP bytes/str names to text."""
-
-    if isinstance(value, bytes):
-        return value.decode("utf-8", errors="replace")
-    return value
