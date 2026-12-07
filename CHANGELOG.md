@@ -2,6 +2,17 @@
 
 All notable changes to Taproot are documented here.
 
+## 0.2.5 - 2026-12-07
+
+Corresponds to VS Code extension `taproot-mcp` `0.1.53` (bundling `taproot_mcp-0.2.5-py3-none-any.whl`) and consolidates all changes since `0.2.3`.
+
+- Added a protocol-agnostic transport layer supporting both `ssh` (default port `22`) and pure-asyncio RFC 854 `telnet` (default port `23`), with automatic POSIX shell vs. network-device CLI detection, optional `prompt_regex`, CLI pagination handling, Shell/Base64 file transfer fallback on POSIX Telnet nodes, and protocol-native interactive sessions (`cluster_session_*`) when `tmux` is unavailable or on non-POSIX CLIs.
+- Added SSH jump-host (`jump_host`) support with multi-hop chaining for both SSH and Telnet targets, topology validation (cycle and protocol checks), cascade tunnel cleanup, and VS Code dashboard terminal command generation (`ssh -J` / `ssh -t ... 'telnet ...'`).
+- Added `taproot-mcp --version` (`-V`) and `taproot-mcp install --ide <vscode|opencode|codex|cursor|qoder|all>` to write or update HTTP MCP client configurations with JSONC support, comment-preserving TOML updates, `--dry-run`, and automatic timestamped backups.
+- Added automatic `sudo` password fallback from `sudo_password` to the node's `password` in the backend, and simplified the VS Code node editor to a single shared password field while preserving existing `sudo_password` entries in `nodes.yaml`.
+- Added managed backend lifecycle alignment in the VS Code extension (`0.1.53`): automatic version detection and offline-first alignment from the bundled wheel into `~/.local/share/taproot-mcp/venv`, the **Update / Align Backend** command (with confirmation prompts for custom `taproot.taprootMcpCommand` paths), automatic local HTTP MCP server startup/reuse (`taproot.autoStartServer`) with port-conflict detection, native VS Code MCP server definition provider (`taproot.mcpServer`) auto-registration, and local-wheel-first **Copy Agent Prompt**.
+- Fixed VS Code node status colors after connectivity checks when some nodes fail (`#1`): reachable nodes are now marked online while failed nodes report offline/error instead of leaving all nodes inactive.
+
 ## 0.2.3 - 2026-07-03
 
 - Released the non-blocking risk audit backend under a new package version so upgrades replace approval-gated 0.2.2 installs.
